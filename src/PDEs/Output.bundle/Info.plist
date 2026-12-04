@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en_US</string>
+    <key>CFBundleExecutable</key>
+    <string>OutputPDE</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.samsung.printer.PDE.Output</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Output Settings</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>3.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>300</string>
+    <key>CFBundleSignature</key>
+    <string>????</string>
+    <key>CFBundleSupportedPlatforms</key>
+    <array>
+        <string>MacOSX</string>
+    </array>
+    <key>NSPrincipalClass</key>
+    <string>SamsungOutputPanel</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright (c) 2025 Samsung Electronics. All rights reserved.</string>
+    <!-- PDE Plugin Interface -->
+    <key>SamsungPDEVersion</key>
+    <string>2.0</string>
+    <key>SamsungPDEType</key>
+    <string>Output</string>
+    <key>SamsungPDECompatibleModels</key>
+    <array>
+        <string>Samsung ML-1630 Series</string>
+    </array>
+    <!-- Supported UI options mapped to PPD OpenUI keywords -->
+    <key>SamsungPDEOptions</key>
+    <array>
+        <dict>
+            <key>PPDKey</key>
+            <string>*PageSize</string>
+            <key>DisplayName</key>
+            <string>Page Size</string>
+            <key>UIType</key>
+            <string>popup</string>
+            <key>DefaultPageSize</key>
+            <string>Letter</string>
+        </dict>
+        <dict>
+            <key>PPDKey</key>
+            <string>*PageRegion</string>
+            <key>DisplayName</key>
+            <string>Page Region</string>
+            <key>UIType</key>
+            <string>popup</string>
+            <key>DefaultPageRegion</key>
+            <string>Letter</string>
+        </dict>
+        <dict>
+            <key>PPDKey</key>
+            <string>*InputSlot</string>
+            <key>DisplayName</key>
+            <string>Paper Source</string>
+            <key>UIType</key>
+            <string>popup</string>
+            <key>DefaultValue</key>
+            <string>Tray1</string>
+        </dict>
+        <dict>
+            <key>PPDKey</key>
+            <string>*MediaType</string>
+            <key>DisplayName</key>
+            <string>Paper Type</string>
+            <key>UIType</key>
+            <string>popup</string>
+            <key>DefaultMediaType</key>
+            <string>Default</string>
+        </dict>
+        <dict>
+            <key>PPDKey</key>
+            <string>*Resolution</string>
+            <key>DisplayName</key>
+            <string>Resolution</string>
+            <key>UIType</key>
+            <string>popup</string>
+            <key>DefaultResolution</key>
+            <string>600dpi</string>
+        </dict>
+        <dict>
+            <key>PPDKey</key>
+            <string>*ColorModel</string>
+            <key>DisplayName</key>
+            <key>Color Mode</key>
+            <key>UIType</key>
+            <string>popup</string>
+            <key>DefaultColorModel</key>
+            <key>Gray</key>
+        </dict>
+    </array>
+</dict>
+</plist>

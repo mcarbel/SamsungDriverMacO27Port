@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en_US</string>
+    <key>CFBundleExecutable</key>
+    <string>PrinterPDE</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.samsung.printer.PDE.Printer</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Printer Settings</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>3.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>300</string>
+    <key>CFBundleSignature</key>
+    <string>????</string>
+    <key>CFBundleSupportedPlatforms</key>
+    <array>
+        <string>MacOSX</string>
+    </array>
+    <key>NSPrincipalClass</key>
+    <string>SamsungPrinterPanel</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright (c) 2025 Samsung Electronics. All rights reserved.</string>
+    <!-- PDE Plugin Interface -->
+    <key>SamsungPDEVersion</key>
+    <string>2.0</string>
+    <key>SamsungPDEType</key>
+    <string>Printer</string>
+    <key>SamsungPDECompatibleModels</key>
+    <array>
+        <string>Samsung ML-1630 Series</string>
+    </array>
+    <!-- Supported UI options mapped to PPD OpenUI keywords -->
+    <key>SamsungPDEOptions</key>
+    <array>
+        <dict>
+            <key>PPDKey</key>
+            <string>*AltitudeOption</string>
+            <key>DisplayName</key>
+            <string>Altitude Correction</string>
+            <key>UIType</key>
+            <string>toggle</string>
+            <key>DefaultValue</key>
+            <string>Off</string>
+        </dict>
+        <dict>
+            <key>PPDKey</key>
+            <string>*TonerSave</string>
+            <key>DisplayName</key>
+            <string>Toner Save Mode</string>
+            <key>UIType</key>
+            <string>toggle</string>
+            <key>DefaultValue</key>
+            <string>PrinterSetting</string>
+        </dict>
+        <dict>
+            <key>PPDKey</key>
+            <string>*Darkness</string>
+            <key>DisplayName</key>
+            <string>Darkness</string>
+            <key>UIType</key>
+            <string>slider</string>
+            <key>MinValue</key>
+            <string>1</string>
+            <key>MaxValue</key>
+            <string>5</string>
+            <key>DefaultValue</key>
+            <string>Normal</string>
+        </dict>
+        <dict>
+            <key>PPDKey</key>
+            <string>*Reprint</string>
+            <key>DisplayName</key>
+            <string>Jam Recovery</string>
+            <key>UIType</key>
+            <string>toggle</string>
+            <key>DefaultValue</key>
+            <string>Off</string>
+        </dict>
+    </array>
+</dict>
+</plist>
