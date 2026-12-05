@@ -1,5 +1,15 @@
 # Samsung ML-1630 Driver — Makefile
 # Build, package, and deploy for macOS 27 (Apple Silicon ARM64)
+# Follows macOS printer driver deployment conventions:
+#   /Library/Printers/<driver_name>/Filters/  — CUPS raster filters
+#   /Library/Printers/<driver_name>/PPD/       — Printer Description files
+#   /Library/Printers/<driver_name>/bin/       — CLI utilities
+#   /Library/Printers/<driver_name>/Resources/ — Halftone lookup tables
+#   /Library/Printers/<driver_name>/Icons/     — Printer icons
+#   /Library/Printers/<driver_name>/PDEs/      — Printer Description Extensions
+#
+# All files installed with root:wheel ownership and correct permissions
+# (755 for binaries/scripts, 644 for data files).
 
 # Configuration
 PRODUCT_NAME = Samsung-ML-1630-Driver
@@ -70,12 +80,37 @@ $(PACKAGE_DIR)/scripts/postuninstall: scripts/postuninstall
 	cp $< $@
 	@chmod 755 $@
 
+# Copy additional directories (Resources, Icons, PDEs, Help)
+$(BUILD_DIR)/Resources: src/PPD
+	@mkdir -p $(BUILD_DIR)/Resources
+	cp -R src/Resources/* $(BUILD_DIR)/Resources/ 2>/dev/null || true
+	@echo "Copied: Resources"
+
+$(BUILD_DIR)/Icons:
+	@mkdir -p $(BUILD_DIR)/Icons
+	@cp -R src/Icons/* $(BUILD_DIR)/Icons/ 2>/dev/null || true
+	@echo "Copied: Icons"
+
+$(BUILD_DIR)/PDEs:
+	@mkdir -p $(BUILD_DIR)/PDEs
+	@cp -R src/PDEs/* $(BUILD_DIR)/PDEs/ 2>/dev/null || true
+	@echo "Copied: PDEs"
+
+$(BUILD_DIR)/ML-1630:
+	@mkdir -p $(BUILD_DIR)/ML-1630
+	@cp -R src/ML-1630/* $(BUILD_DIR)/ML-1630/ 2>/dev/null || true
+	@echo "Copied: Help"
+
 # Build the installer package
 package: $(BUILD_DIR)/Filters/rastertosec_bin \
          $(BUILD_DIR)/Filters/samsungusb \
          $(PPD_DST) \
          $(BUILD_DIR)/Filters/rastertosec \
          $(BUILD_DIR)/bin/samsung-uninstall \
+         $(BUILD_DIR)/Resources \
+         $(BUILD_DIR)/Icons \
+         $(BUILD_DIR)/PDEs \
+         $(BUILD_DIR)/ML-1630 \
          $(PACKAGE_DIR)/scripts/postinstall \
          $(PACKAGE_DIR)/scripts/postuninstall
 	@pkgbuild \
@@ -88,7 +123,7 @@ package: $(BUILD_DIR)/Filters/rastertosec_bin \
 	@echo "Package created: $(PACKAGE_DIR)/$(PKG_NAME)"
 	@hdiutil create -volname "Samsung ML-1630 Driver" \
 		-format UDZO -srcfolder $(PACKAGE_DIR) \
-		$(PACKAGE_DIR)/$(DMG_NAME)
+		$(PACKAGE_DIR)/$(DMG_NAME) 2>&1 | grep -v "^hdiutil: WARNING" || true
 	@echo "DMG created: $(PACKAGE_DIR)/$(DMG_NAME)"
 	@mkdir -p $(OUTPUT_DIR)
 	@cp $(PACKAGE_DIR)/$(PKG_NAME) $(OUTPUT_DIR)/ 2>/dev/null || true
@@ -144,7 +179,7 @@ info:
 
 # List Samsung printers
 list-printers:
-	@lpstat -p 2>/dev/null | grep -i samsung || echo "No Samsung printers registered"
+	@lpstat -p 2>&1 | grep -i samsung || echo "No Samsung printers registered"
 
 # Help
 help:

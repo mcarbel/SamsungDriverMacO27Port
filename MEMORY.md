@@ -1,0 +1,2 @@
+- [Samsung ML-1630 Custom Protocol](docs/SAMSUNG-ML1630-PROTOCOL.md) — SEC Protocol v2 frame format, vendor codes (0x50–0x58), macOS 27 workaround
+- [USB Write Limitation](docs/USB-WRITE-LIMITATION.md) — Full investigation results, exhaustive selector scan (0–500), root cause analysis, 5-strategy fallback
