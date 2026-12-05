@@ -1,0 +1,41 @@
+#!/bin/sh
+INSTALL_ROOT="/Library/Printers/SamsungDriverMacO27Port"
+FILTERS_DIR="$INSTALL_ROOT/Filters"
+PPD_DIR="$INSTALL_ROOT/PPD"
+FILTER_BIN="${PWD}/Filters/rastertosec_bin"
+SAMSUNG_USB_BIN="${PWD}/Filters/samsungusb"
+WRAPPER="${PWD}/Filters/rastertosec"
+PPD_FILE="${PWD}/PPD/Samsung ML-1630 Series.ppd"
+
+mkdir -p "$FILTERS_DIR" "$PPD_DIR"
+
+if [ -f "$FILTER_BIN" ]; then
+    cp -f "$FILTER_BIN" "$FILTERS_DIR/rastertosec_bin"
+    chmod 755 "$FILTERS_DIR/rastertosec_bin"
+    echo "  [OK] rastertosec_bin installed"
+fi
+
+if [ -f "$SAMSUNG_USB_BIN" ]; then
+    cp -f "$SAMSUNG_USB_BIN" "$FILTERS_DIR/samsungusb"
+    chmod 755 "$FILTERS_DIR/samsungusb"
+    echo "  [OK] samsungusb installed"
+fi
+
+if [ -f "$WRAPPER" ]; then
+    cp -f "$WRAPPER" "$FILTERS_DIR/rastertosec"
+    chmod 755 "$FILTERS_DIR/rastertosec"
+    echo "  [OK] wrapper script installed"
+fi
+
+if [ -f "$PPD_FILE" ]; then
+    cp -f "$PPD_FILE" "$PPD_DIR/Samsung ML-1630 Series.ppd"
+    chmod 644 "$PPD_DIR/Samsung ML-1630 Series.ppd"
+    echo "  [OK] PPD installed"
+fi
+
+if [ -x /usr/sbin/cupsrestart ]; then
+    cupsrestart >/dev/null 2>&1 || true
+    echo "  [OK] CUPS restarted"
+fi
+
+echo "Installation complete."

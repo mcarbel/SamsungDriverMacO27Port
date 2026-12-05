@@ -1,0 +1,79 @@
+#!/bin/sh
+# Samsung ML-1630 Driver — Uninstaller CLI tool
+# Usage: samsung-uninstall [--force] [--list-printers] [--help]
+
+INSTALL_ROOT="/Library/Printers/SamsungDriverMacO27Port"
+FILTERS_DIR="$INSTALL_ROOT/Filters"
+PPD_DIR="$INSTALL_ROOT/PPD"
+PRINTER_NAME="Samsung-ML-1630"
+FORCE=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --force)
+            FORCE=1
+            ;;
+        --list-printers)
+            echo "Registered printers using Samsung ML-1630 driver:"
+            lpinfo -m 2>/dev/null | grep -i samsung || echo "  (none found)"
+            lpstat -p 2>/dev/null | grep -i samsung || echo "  (none active)"
+            exit 0
+            ;;
+        --help|-h)
+            echo "Usage: samsung-uninstall [--force] [--list-printers]"
+            echo ""
+            echo "Options:"
+            echo "  --force          Remove all Samsung-ML-1630 printer queues and files"
+            echo "  --list-printers  List printers using this driver"
+            echo "  --help           Show this help"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg"
+            echo "Use --help for usage information"
+            exit 1
+            ;;
+    esac
+done
+
+echo "Samsung ML-1630 Driver — Uninstaller"
+echo "====================================="
+
+if [ ! -d "$INSTALL_ROOT" ]; then
+    echo "Installation not found at $INSTALL_ROOT"
+    echo "The driver may already be uninstalled."
+    exit 0
+fi
+
+echo ""
+echo "Installed files:"
+ls -la "$FILTERS_DIR/" 2>/dev/null || echo "  (no filters)"
+ls -la "$PPD_DIR/" 2>/dev/null || echo "  (no PPD)"
+
+echo ""
+echo "Active printers:"
+lpstat -p 2>/dev/null | grep -i "samsung\|ml-1630" || echo "  (none active)"
+
+if [ "$FORCE" -eq 1 ]; then
+    echo ""
+    echo "Removing printer queues..."
+    lpadmin -x "$PRINTER_NAME" 2>/dev/null || true
+    lpadmin -x "Samsung-ML-1630-1" 2>/dev/null || true
+    lpadmin -x "Samsung-ML-1630-2" 2>/dev/null || true
+
+    echo ""
+    echo "Removing installation files..."
+    rm -rf "$INSTALL_ROOT"
+    echo "  Removed: $INSTALL_ROOT"
+
+    echo ""
+    echo "Restarting CUPS..."
+    cupsrestart >/dev/null 2>&1 || true
+
+    echo ""
+    echo "Uninstallation complete."
+else
+    echo ""
+    echo "Add --force to remove all files and printer queues."
+    echo "Add --list-printers to see active printers."
+fi

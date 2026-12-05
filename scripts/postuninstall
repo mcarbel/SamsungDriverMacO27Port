@@ -1,0 +1,25 @@
+#!/bin/sh
+INSTALL_ROOT="/Library/Printers/SamsungDriverMacO27Port"
+FILTERS_DIR="$INSTALL_ROOT/Filters"
+PPD_DIR="$INSTALL_ROOT/PPD"
+PRINTER_NAME="Samsung-ML-1630"
+
+lpadmin -x "$PRINTER_NAME" 2>/dev/null || true
+if [ -d "$FILTERS_DIR" ]; then
+    rm -rf "$FILTERS_DIR"
+    echo "  [OK] Filters removed"
+fi
+if [ -d "$PPD_DIR" ]; then
+    rm -rf "$PPD_DIR"
+    echo "  [OK] PPD removed"
+fi
+if [ -d "$INSTALL_ROOT" ]; then
+    rm -rf "$INSTALL_ROOT"
+    echo "  [OK] Installation root removed"
+fi
+if [ -x /usr/sbin/cupsrestart ]; then
+    cupsrestart >/dev/null 2>&1 || true
+    echo "  [OK] CUPS restarted"
+fi
+
+echo "Uninstallation complete."
