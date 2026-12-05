@@ -28,6 +28,9 @@
 #include <unistd.h>
 #include <errno.h>
 #include <libgen.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/usb/IOUSBLib.h>
 
 /* ============================================================
  * CUPS Raster Format (cups-raster)
@@ -123,7 +126,7 @@ _Static_assert(sizeof(sec_frame_header_t) == 12,
 #define MAX_PAGE_HEIGHT 3508    /* 17" at 600dpi */
 #define MAX_BAND_HEIGHT 128     /* Maximum scanlines per band */
 #define MAX_FRAME_SIZE  (MAX_PAGE_WIDTH * MAX_BAND_HEIGHT / 8 + 256)
-#define CUPS_RAS2_SIG   0x72617332
+#define CUPS_RAS2_SIG   0x32736172
 
 /* Default operating parameters */
 static const uint8_t DEFAULT_DENSITY = 3;      /* Middle of 1-5 range */
@@ -164,6 +167,21 @@ typedef struct {
  */
 
 /* ============================================================
+ * USB Device State — direct write to Samsung ML-1630
+ * ============================================================
+ */
+static io_connect_t g_usb_conn = MACH_PORT_NULL;
+static io_service_t g_usb_service = MACH_PORT_NULL;
+static char g_usb_serial[256] = "";
+static uint32_t g_frames_written = 0;
+
+static int usb_find_device(void);
+static int usb_open_device(io_service_t service);
+static int usb_write_data(const uint8_t *data, uint32_t len);
+static void usb_close_device(void);
+static void usb_cleanup(void);
+
+/* ============================================================
  * Function Prototypes
  */
 static int parse_args(int argc, char *argv[]);
@@ -174,6 +192,7 @@ static void free_halftone(halftone_buffer_t *ht);
 static int convert_halftone(halftone_buffer_t *ht);
 static int write_sec_header(sec_frame_header_t *frame, uint8_t type, uint8_t seq, uint32_t len);
 static int write_sec_frame(sec_frame_header_t *frame, const uint8_t *data, uint32_t len, uint8_t seq);
+static int write_sec_frame_usb(sec_frame_header_t *frame, const uint8_t *data, uint32_t len, uint8_t seq);
 static uint32_t compute_crc32(const uint8_t *data, uint32_t len);
 static int write_preamble(void);
 static int write_command_frame(uint8_t *cmd_data, uint16_t cmd_len);
@@ -190,11 +209,13 @@ int main(int argc, char *argv[])
 {
     char *debug_path = NULL;
     FILE *debug_fp = NULL;
+    char *usb_serial = NULL;
 
     /* Parse command-line arguments */
     if (parse_args(argc, argv) < 0) {
         fprintf(stderr, " rastertosec: usage: rastertosec <job> <user> <title> <copies> [options]\n");
         fprintf(stderr, "   Environment: DEBUG=<path>, BAND_HEIGHT=<n>, DARKNESS=<1-5>\n");
+        fprintf(stderr, "   Environment: SAMSUNG_USB_SERIAL=<serial> (write directly to USB device)\n");
         return 1;
     }
 
@@ -211,12 +232,52 @@ int main(int argc, char *argv[])
         }
     }
 
+    /* Check for USB serial — if provided, write directly to USB device */
+    usb_serial = getenv("SAMSUNG_USB_SERIAL");
+    if (usb_serial && usb_serial[0] != '\0') {
+        strncpy(g_usb_serial, usb_serial, sizeof(g_usb_serial) - 1);
+        g_usb_serial[sizeof(g_usb_serial) - 1] = '\0';
+        g_usb_service = MACH_PORT_NULL;
+
+        if (g_debug) {
+            fprintf(stderr, " rastertosec: USB mode — serial: %s\n", g_usb_serial);
+        }
+
+        if (usb_find_device() < 0) {
+            fprintf(stderr, " rastertosec: USB device not found (serial: %s)\n", g_usb_serial);
+            fprintf(stderr, " rastertosec: falling back to stdout output\n");
+            g_usb_serial[0] = '\0';
+        } else {
+            if (usb_open_device(g_usb_service) < 0) {
+                fprintf(stderr, " rastertosec: failed to open USB device\n");
+                fprintf(stderr, " rastertosec: falling back to stdout output\n");
+                if (g_usb_service != MACH_PORT_NULL) {
+                    IOObjectRelease(g_usb_service);
+                    g_usb_service = MACH_PORT_NULL;
+                }
+                usb_cleanup();
+                g_usb_serial[0] = '\0';
+            } else {
+                /* Release the service reference — we now have the connection */
+                if (g_usb_service != MACH_PORT_NULL) {
+                    IOObjectRelease(g_usb_service);
+                    g_usb_service = MACH_PORT_NULL;
+                }
+                if (g_debug) {
+                    fprintf(stderr, " rastertosec: USB device opened successfully (conn=%u)\n",
+                            (unsigned)g_usb_conn);
+                }
+            }
+        }
+    }
+
     /* Read and process the CUPS raster header */
     cups_raster_header_t hdr;
     memset(&hdr, 0, sizeof(hdr));
 
     if (read_cups_header(stdin, &hdr) < 0) {
         fprintf(stderr, " rastertosec: failed to read CUPS raster header\n");
+        usb_cleanup();
         return 1;
     }
 
@@ -226,6 +287,7 @@ int main(int argc, char *argv[])
         fprintf(stderr, " rastertosec: buffers: %d, depth: %d\n",
                 hdr.buffers, hdr.depth);
         fprintf(stderr, " rastertosec: copies: %d\n", hdr.copies);
+        fprintf(stderr, " rastertosec: USB serial: %s\n", g_usb_serial[0] ? g_usb_serial : "(none)");
     }
 
     /* Process each page/copy */
@@ -235,9 +297,20 @@ int main(int argc, char *argv[])
     sec_frame_eop_t eop_frame;
     memset(&eop_frame, 0, sizeof(eop_frame));
     write_sec_header(&eop_frame, SEC_FRAME_END, 0xFF, 0);
+    /* If USB is active, also write EOP to USB */
+    if (g_usb_serial[0]) {
+        write_sec_frame_usb(&eop_frame, NULL, 0, 0xFF);
+    }
 
     if (debug_fp) {
         fclose(debug_fp);
+    }
+
+    /* Close USB connection */
+    usb_close_device();
+
+    if (g_debug && g_frames_written > 0) {
+        fprintf(stderr, " rastertosec: wrote %u frames to USB device\n", g_frames_written);
     }
 
     return result == 0 ? 0 : 1;
@@ -561,20 +634,30 @@ static int write_sec_header(sec_frame_header_t *frame, uint8_t type, uint8_t seq
 /* ============================================================
  * write_sec_frame — Write complete SEC frame with CRC32
  * ============================================================
+ * Writes to stdout AND to USB if USB device is connected.
  */
 static int write_sec_frame(sec_frame_header_t *frame, const uint8_t *data, uint32_t len, uint8_t seq)
 {
     size_t written;
     uint32_t crc;
+    int ret;
 
-    /* Write frame header */
+    /* If USB mode is enabled, write ONLY to USB (skip stdout to avoid blocking) */
+    if (g_usb_serial[0]) {
+        ret = write_sec_frame_usb(frame, data, len, seq);
+        if (ret < 0) {
+            fprintf(stderr, " rastertosec: warning: USB write failed for seq=%u\n", seq);
+        }
+        return 0;  /* Skip stdout when USB mode is enabled */
+    }
+
+    /* Write to stdout (backwards compatibility — always write for non-USB mode) */
     written = fwrite(frame, 1, 12, stdout);
     if (written != 12) {
         fprintf(stderr, " rastertosec: short write: frame header\n");
         return -1;
     }
 
-    /* Write frame payload */
     if (data && len > 0) {
         written = fwrite(data, 1, len, stdout);
         if ((uint32_t)written != len) {
@@ -593,6 +676,199 @@ static int write_sec_frame(sec_frame_header_t *frame, const uint8_t *data, uint3
     }
 
     return 0;
+}
+
+/* ============================================================
+ * write_sec_frame_usb — Write SEC frame directly to USB device
+ * ============================================================
+ * Uses IOConnectCallMethod(selector=4) — WritePipe on the USB device.
+ */
+static int write_sec_frame_usb(sec_frame_header_t *frame, const uint8_t *data, uint32_t len, uint8_t seq)
+{
+    (void)seq;  /* Frame counter managed internally */
+
+    /* Build complete frame in a buffer */
+    size_t frame_size = 12 + len + 4;  /* header + payload + CRC */
+    uint8_t *frame_buf = malloc(frame_size);
+    if (!frame_buf) {
+        fprintf(stderr, " rastertosec: failed to allocate frame buffer (%zu bytes)\n", frame_size);
+        return -1;
+    }
+
+    /* Write frame header */
+    memcpy(frame_buf, frame->magic, 4);
+    frame_buf[4] = frame->frame_type;
+    frame_buf[5] = 0;
+    frame_buf[6] = 0;
+    frame_buf[7] = (uint8_t)((len >> 16) & 0xFF);
+    frame_buf[8] = (uint8_t)((len >> 8) & 0xFF);
+    frame_buf[9] = (uint8_t)(len & 0xFF);
+    frame_buf[10] = frame->status_code;
+    frame_buf[11] = frame->sequence;
+
+    /* Write payload */
+    if (data && len > 0) {
+        memcpy(frame_buf + 12, data, len);
+    }
+
+    /* Write CRC32 */
+    uint32_t crc = compute_crc32(data, len);
+    memcpy(frame_buf + 12 + len, &crc, 4);
+
+    /* Write to USB device via IOConnectCallMethod (selector 4 = WritePipe) */
+    IOReturn ret;
+    UInt8 output_buf[256] = {0};
+    size_t output_buf_size = sizeof(output_buf);
+    uint64_t output[2] = {0};
+    UInt32 output_count = 2;
+    const uint64_t scalars[2] = { 1, 2 };  /* pipe=1 (bulk out), transfer=2 (bulk) */
+
+    ret = IOConnectCallMethod(g_usb_conn, 4 /* WritePipe */,
+        scalars, 2, frame_buf, (uint32_t)frame_size,
+        output, &output_count, output_buf, &output_buf_size);
+
+    free(frame_buf);
+
+    if (ret == kIOReturnSuccess) {
+        g_frames_written++;
+        return 0;
+    }
+
+    fprintf(stderr, " rastertosec: USB write failed (ret=0x%X, frame_size=%zu)\n", (unsigned)ret, frame_size);
+    return -1;
+}
+
+/* ============================================================
+ * USB Device Functions
+ * ============================================================
+ */
+static int usb_find_device(void)
+{
+    io_iterator_t iter;
+    io_service_t service;
+    CFNumberRef cf_vid = NULL;
+    SInt32 vid = 0;
+    CFStringRef cf_serial = NULL;
+    CFMutableDictionaryRef match_dict;
+    char serial_buf[256] = {0};
+    size_t slen;
+
+    match_dict = IOServiceMatching("IOUSBHostDevice");
+    if (!match_dict) return -1;
+
+    IOReturn ret = IOServiceGetMatchingServices(kIOMainPortDefault, match_dict, &iter);
+    if (ret != KERN_SUCCESS || iter == MACH_PORT_NULL) {
+        fprintf(stderr, " rastertosec: usb_find_device: no USB devices found (ret=0x%X)\n", (unsigned)ret);
+        return -1;
+    }
+
+    while ((service = IOIteratorNext(iter)) != MACH_PORT_NULL) {
+        /* Check vendor ID — Samsung = 0x04E8 = 1256 */
+        cf_vid = (CFNumberRef)IORegistryEntryCreateCFProperty(
+                    service, CFSTR("idVendor"), kCFAllocatorDefault, 0);
+        if (!cf_vid) { IOObjectRelease(service); continue; }
+        CFNumberGetValue(cf_vid, kCFNumberSInt32Type, &vid);
+        CFRelease(cf_vid);
+
+        if ((UInt16)vid != 0x04E8) {
+            IOObjectRelease(service);
+            continue;
+        }
+
+        /* Check serial number */
+        cf_serial = (CFStringRef)IORegistryEntryCreateCFProperty(
+                        service, CFSTR("USB Serial Number"), kCFAllocatorDefault, 0);
+        if (!cf_serial) { IOObjectRelease(service); continue; }
+
+        CFStringGetCString(cf_serial, serial_buf, sizeof(serial_buf), kCFStringEncodingUTF8);
+        CFRelease(cf_serial);
+
+        /* Strip trailing '.' if present */
+        slen = strlen(serial_buf);
+        if (slen > 0 && serial_buf[slen - 1] == '.') serial_buf[slen - 1] = '\0';
+
+        if (strcmp(serial_buf, g_usb_serial) == 0) {
+            /* Found the target device — store service for usb_open_device */
+            g_usb_service = service;  /* Caller will open connection and release service */
+            IOObjectRelease(iter);
+            return 0;
+        }
+
+        IOObjectRelease(service);
+    }
+
+    IOObjectRelease(iter);
+    fprintf(stderr, " rastertosec: USB device not found (serial: %s, vendor: 0x04E8)\n", g_usb_serial);
+    return -1;
+}
+
+static int usb_open_device(io_service_t service)
+{
+    IOReturn ret;
+    char name[128] = {0};
+
+    if (service == MACH_PORT_NULL) {
+        fprintf(stderr, " rastertosec: usb_open_device: no service found\n");
+        return -1;
+    }
+
+    /* Get device name before releasing */
+    IORegistryEntryGetName(service, name);
+
+    /* Open device connection */
+    ret = IOServiceOpen(service, mach_task_self(), 0, &g_usb_conn);
+
+    /* Release service — we now have the connection */
+    IOObjectRelease(service);
+    g_usb_service = MACH_PORT_NULL;
+
+    if (ret != kIOReturnSuccess) {
+        fprintf(stderr, " rastertosec: IOServiceOpen on USB device failed (0x%X)\n", (unsigned)ret);
+        return -1;
+    }
+
+    if (g_debug) {
+        fprintf(stderr, " rastertosec: USB device opened: %s (conn=%u)\n", name, (unsigned)g_usb_conn);
+    }
+
+    return 0;
+}
+
+static int usb_write_data(const uint8_t *data, uint32_t len)
+{
+    IOReturn ret;
+    UInt8 output_buf[256] = {0};
+    size_t output_buf_size = sizeof(output_buf);
+    uint64_t output[2] = {0};
+    UInt32 output_count = 2;
+    const uint64_t scalars[2] = { 1, 2 };  /* pipe=1 (bulk out), transfer=2 (bulk) */
+
+    ret = IOConnectCallMethod(g_usb_conn, 4 /* WritePipe */,
+        scalars, 2, (void *)data, len,
+        output, &output_count, output_buf, &output_buf_size);
+
+    if (ret == kIOReturnSuccess) {
+        g_frames_written++;
+        return 0;
+    }
+
+    fprintf(stderr, " rastertosec: USB write failed (ret=0x%X, len=%u)\n", (unsigned)ret, len);
+    return -1;
+}
+
+static void usb_close_device(void)
+{
+    if (g_usb_conn != MACH_PORT_NULL) {
+        IOServiceClose(g_usb_conn);
+        g_usb_conn = MACH_PORT_NULL;
+    }
+}
+
+static void usb_cleanup(void)
+{
+    usb_close_device();
+    g_frames_written = 0;
+    g_usb_serial[0] = '\0';
 }
 
 /* ============================================================
@@ -743,8 +1019,9 @@ static int process_page(cups_raster_header_t *hdr, FILE *fp)
     }
 
     /* Write SEC frames for each band */
-    uint8_t band_offset = 0;
-    uint8_t frame_seq = 0;
+    /* FIX: use uint32_t for band_offset and frame_seq to prevent uint8_t overflow/loop */
+    uint32_t band_offset = 0;
+    uint32_t frame_seq = 0;
     sec_frame_header_t frame;
 
     /* Write printer preamble first */
@@ -756,14 +1033,17 @@ static int process_page(cups_raster_header_t *hdr, FILE *fp)
             band_height = (uint16_t)(ht.height - band_offset);
         }
 
-        /* Calculate halftone bytes for this band */
+        /* Calculate halftone bytes for this band (bit-packed: 1 bit per pixel) */
         uint32_t band_halftone_bytes = ((size_t)ht.width * (size_t)band_height + 7) / 8;
+        /* Halftone stride: width / 8 bytes per scanline (bit-packed) */
+        /* FIX: use halftone_stride (not 0xff masked) to avoid 8.6x redundant frames */
+        uint32_t halftone_stride = ((size_t)ht.width + 7) / 8;
 
         /* Create SEC data frame for this band */
         write_sec_header(&frame, SEC_FRAME_DATA, frame_seq, band_halftone_bytes);
 
-        /* Write the band's halftone data */
-        size_t data_offset = (size_t)band_offset * ht.bytes_per_line;
+        /* Write the band's halftone data using correct bit-packed stride */
+        size_t data_offset = (size_t)band_offset * halftone_stride;
         write_sec_frame(&frame, ht.halftone_data + data_offset,
                         band_halftone_bytes, frame_seq);
 
