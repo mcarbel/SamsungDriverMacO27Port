@@ -1,10 +1,12 @@
 #!/bin/sh
-# Samsung ML-1630 Driver — Uninstaller CLI tool
-# Usage: samsung-uninstall [--force] [--list-printers] [--help]
+# Samsung ML-1630 Driver — Uninstaller CLI Tool
+# Usage: sudo samsung-uninstall [--force] [--list-printers] [--help]
+
+set -e
 
 INSTALL_ROOT="/Library/Printers/SamsungDriverMacO27Port"
-FILTERS_DIR="$INSTALL_ROOT/Filters"
-PPD_DIR="$INSTALL_ROOT/PPD"
+MACOS_PPD="/Library/Printers/PPDs/Contents/Resources/Samsung ML-1630 Series.ppd"
+LEGACY_CUPS_PPD="/usr/share/cups/model/Samsung ML-1630 Series.ppd"
 PRINTER_NAME="Samsung-ML-1630"
 FORCE=0
 
@@ -14,23 +16,22 @@ for arg in "$@"; do
             FORCE=1
             ;;
         --list-printers)
-            echo "Registered printers using Samsung ML-1630 driver:"
-            lpinfo -m 2>/dev/null | grep -i samsung || echo "  (none found)"
-            lpstat -p 2>/dev/null | grep -i samsung || echo "  (none active)"
+            echo "Registered printers matching Samsung ML-1630:"
+            lpstat -p 2>/dev/null | grep -iE "samsung|ml-1630" || echo "  (none active)"
             exit 0
             ;;
         --help|-h)
-            echo "Usage: samsung-uninstall [--force] [--list-printers]"
+            echo "Usage: sudo samsung-uninstall [--force] [--list-printers]"
             echo ""
             echo "Options:"
-            echo "  --force          Remove all Samsung-ML-1630 printer queues and files"
-            echo "  --list-printers  List printers using this driver"
+            echo "  --force          Remove Samsung ML-1630 printer queues and all driver files"
+            echo "  --list-printers  List active Samsung printers"
             echo "  --help           Show this help"
             exit 0
             ;;
         *)
-            echo "Unknown option: $arg"
-            echo "Use --help for usage information"
+            echo "Unknown option: $arg" >&2
+            echo "Use --help for usage information" >&2
             exit 1
             ;;
     esac
@@ -39,41 +40,44 @@ done
 echo "Samsung ML-1630 Driver — Uninstaller"
 echo "====================================="
 
-if [ ! -d "$INSTALL_ROOT" ]; then
-    echo "Installation not found at $INSTALL_ROOT"
-    echo "The driver may already be uninstalled."
-    exit 0
-fi
-
 echo ""
-echo "Installed files:"
-ls -la "$FILTERS_DIR/" 2>/dev/null || echo "  (no filters)"
-ls -la "$PPD_DIR/" 2>/dev/null || echo "  (no PPD)"
+echo "Installed driver path: $INSTALL_ROOT"
+if [ -d "$INSTALL_ROOT" ]; then
+    ls -la "$INSTALL_ROOT/Filters/" 2>/dev/null || true
+    ls -la "$INSTALL_ROOT/PPD/" 2>/dev/null || true
+else
+    echo "  (not installed)"
+fi
 
 echo ""
 echo "Active printers:"
-lpstat -p 2>/dev/null | grep -i "samsung\|ml-1630" || echo "  (none active)"
+lpstat -p 2>/dev/null | grep -iE "samsung|ml-1630" || echo "  (none active)"
 
-if [ "$FORCE" -eq 1 ]; then
+if [ "$FORCE" -ne 1 ]; then
     echo ""
-    echo "Removing printer queues..."
-    lpadmin -x "$PRINTER_NAME" 2>/dev/null || true
-    lpadmin -x "Samsung-ML-1630-1" 2>/dev/null || true
-    lpadmin -x "Samsung-ML-1630-2" 2>/dev/null || true
-
-    echo ""
-    echo "Removing installation files..."
-    rm -rf "$INSTALL_ROOT"
-    echo "  Removed: $INSTALL_ROOT"
-
-    echo ""
-    echo "Restarting CUPS..."
-    cupsrestart >/dev/null 2>&1 || true
-
-    echo ""
-    echo "Uninstallation complete."
-else
-    echo ""
-    echo "Add --force to remove all files and printer queues."
-    echo "Add --list-printers to see active printers."
+    echo "Re-run with --force (as root) to remove printer queues and driver files."
+    exit 0
 fi
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "ERROR: --force requires root privileges (use sudo)." >&2
+    exit 1
+fi
+
+echo ""
+echo "Removing printer queues..."
+for q in "$PRINTER_NAME" "Samsung-ML-1630-1" "Samsung-ML-1630-2" "Samsung_ML_1630_Series"; do
+    lpadmin -x "$q" 2>/dev/null || true
+done
+
+echo "Removing driver files..."
+rm -rf "$INSTALL_ROOT"
+rm -f "$MACOS_PPD"
+rm -f "$LEGACY_CUPS_PPD" 2>/dev/null || true
+pkgutil --forget com.samsung.SamsungML1630Driver >/dev/null 2>&1 || true
+
+echo "Restarting CUPS..."
+/bin/launchctl kickstart -k system/org.cups.cupsd >/dev/null 2>&1 || true
+
+echo ""
+echo "Uninstallation complete."

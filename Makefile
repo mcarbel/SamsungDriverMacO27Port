@@ -1,199 +1,178 @@
-# Samsung ML-1630 Driver — Makefile
-# Build, package, and deploy for macOS 27 (Apple Silicon ARM64)
-# Follows macOS printer driver deployment conventions:
-#   /Library/Printers/<driver_name>/Filters/  — CUPS raster filters
-#   /Library/Printers/<driver_name>/PPD/       — Printer Description files
-#   /Library/Printers/<driver_name>/bin/       — CLI utilities
-#   /Library/Printers/<driver_name>/Resources/ — Halftone lookup tables
-#   /Library/Printers/<driver_name>/Icons/     — Printer icons
-#   /Library/Printers/<driver_name>/PDEs/      — Printer Description Extensions
+# Samsung ML-1630 Series Driver — Unified Makefile (macOS ARM64)
 #
-# All files installed with root:wheel ownership and correct permissions
-# (755 for binaries/scripts, 644 for data files).
+# Builds the native ARM64 CUPS raster-to-QPDL/SPL-2 filter (`rastertosec`),
+# USB diagnostic tool (`check_usb`), round-trip unit test suite, and macOS
+# installer (.pkg + .dmg).
+#
+# Deployment layout:
+#   /Library/Printers/SamsungDriverMacO27Port/
+#     ├── Filters/rastertosec
+#     ├── PPD/Samsung ML-1630 Series.ppd
+#     └── bin/{check_usb, samsung-uninstall}
 
-# Configuration
-PRODUCT_NAME = Samsung-ML-1630-Driver
-PACKAGE_DIR = _package
-OUTPUT_DIR = output
-FILTERS_SRC = src/Filters
-BUILD_DIR = $(PACKAGE_DIR)/build
-INSTALL_ROOT = /Library/Printers/SamsungDriverMacO27Port
-CODE_SIGN_ID ?=
-DATE := $(shell date +%Y%m%d)
-PKG_NAME = $(PRODUCT_NAME)-macOS27-$(DATE).pkg
-DMG_NAME = $(PRODUCT_NAME)-macOS27-$(DATE).dmg
+PRODUCT_NAME  := Samsung-ML-1630-Driver
+VERSION       := 3.1.0
+PKG_ID        := com.samsung.SamsungML1630Driver
+INSTALL_ROOT  := /Library/Printers/SamsungDriverMacO27Port
+MACOS_PPD_DIR := /Library/Printers/PPDs/Contents/Resources
 
-CC = clang
-CFLAGS = -arch arm64 -O2
-FRAMEWORKS = -framework CoreFoundation -framework IOKit -framework CoreGraphics
+BUILD_DIR     := build
+PACKAGE_DIR   := _package
+OUTPUT_DIR    := output
+DATE          := $(shell date +%Y%m%d)
+PKG_NAME      := $(PRODUCT_NAME)-macOS-arm64-$(VERSION)-$(DATE).pkg
+DMG_NAME      := $(PRODUCT_NAME)-macOS-arm64-$(VERSION)-$(DATE).dmg
 
-.PHONY: all package install sign test clean add-printer info list-printers help
+CC            := clang
+CFLAGS        := -arch arm64 -O2 -std=c11 -Wall -Wextra -Werror
+CUPS_LIBS     := -lcups -lcupsimage -lm
+USB_FRAMEWORKS:= -framework CoreFoundation -framework IOKit
+CODE_SIGN_ID  ?=
 
-all: package
+FILTER_SRC    := src/Filters/rastertosec.c
+FILTER_BIN    := $(BUILD_DIR)/Filters/rastertosec
+USB_SRC       := src/Utils/check_usb.c
+USB_BIN       := $(BUILD_DIR)/bin/check_usb
+PPD_SRC       := src/PPD/Samsung ML-1630 Series.ppd
+TEST_BIN      := $(BUILD_DIR)/test_qpdl
 
-# Build rastertosec_bin
-$(BUILD_DIR)/Filters/rastertosec_bin: $(FILTERS_SRC)/rastertosec.c
+.PHONY: all build test test-ppd package sign install add-printer clean info list-printers help
+
+all: build
+
+build: $(FILTER_BIN) $(USB_BIN)
+	@echo "Build complete: $(FILTER_BIN), $(USB_BIN)"
+
+$(FILTER_BIN): $(FILTER_SRC)
 	@mkdir -p $(BUILD_DIR)/Filters
-	$(CC) $(CFLAGS) $< -o $@ $(FRAMEWORKS)
-	@echo "Built: $@"
-
-# Build samsungusb
-$(BUILD_DIR)/Filters/samsungusb: $(FILTERS_SRC)/samsungusb.c
-	@mkdir -p $(BUILD_DIR)/Filters
-	$(CC) $(CFLAGS) $< -o $@ $(FRAMEWORKS)
-	@echo "Built: $@"
-
-# Copy PPD (note: filename has spaces — use .PHONY target)
-PPD_DST = $(BUILD_DIR)/PPD/Samsung ML-1630 Series.ppd
-PPD_SRC = src/PPD/Samsung ML-1630 Series.ppd
-.PHONY: $(PPD_DST)
-$(PPD_DST): FORCE
-	@mkdir -p $(BUILD_DIR)/PPD
-	cp "$(PPD_SRC)" "$(PPD_DST)"
-	@echo "Copied: $@"
-
-FORCE:
-
-# Install wrapper script
-$(BUILD_DIR)/Filters/rastertosec: scripts/rastertosec
-	@mkdir -p $(BUILD_DIR)/Filters
-	cp $< $@
+	$(CC) $(CFLAGS) $< -o $@ $(CUPS_LIBS)
 	@chmod 755 $@
-	@echo "Installed: $@"
+	@echo "Built: $@"
 
-# Install uninstaller CLI tool
-$(BUILD_DIR)/bin/samsung-uninstall: scripts/samsung-uninstall
+$(USB_BIN): $(USB_SRC)
 	@mkdir -p $(BUILD_DIR)/bin
-	cp $< $@
+	$(CC) $(CFLAGS) $< -o $@ $(USB_FRAMEWORKS)
 	@chmod 755 $@
-	@echo "Installed: $@"
+	@echo "Built: $@"
 
-# Install postinstall script
-$(PACKAGE_DIR)/scripts/postinstall: scripts/postinstall
-	@mkdir -p $(PACKAGE_DIR)/scripts
-	cp $< $@
-	@chmod 755 $@
+$(TEST_BIN): tests/test_qpdl.c
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) $< -o $@ $(CUPS_LIBS)
 
-# Install postuninstall script
-$(PACKAGE_DIR)/scripts/postuninstall: scripts/postuninstall
-	@mkdir -p $(PACKAGE_DIR)/scripts
-	cp $< $@
-	@chmod 755 $@
+# Validate PPD syntax, translations, and dimensions with cupstestppd
+test-ppd:
+	@echo "=== Validating PPD with cupstestppd ==="
+	@cupstestppd -I filters "$(PPD_SRC)"
 
-# Copy additional directories (Resources, Icons, PDEs, Help)
-$(BUILD_DIR)/Resources: src/PPD
-	@mkdir -p $(BUILD_DIR)/Resources
-	cp -R src/Resources/* $(BUILD_DIR)/Resources/ 2>/dev/null || true
-	@echo "Copied: Resources"
+# Build and run end-to-end CUPS Raster v2 -> QPDL v2 (Algo 0x11) round-trip tests
+test: $(FILTER_BIN) $(TEST_BIN) test-ppd
+	@echo "=== Running CUPS Raster -> QPDL v2 Round-Trip Tests ==="
+	@$(TEST_BIN) $(FILTER_BIN)
 
-$(BUILD_DIR)/Icons:
-	@mkdir -p $(BUILD_DIR)/Icons
-	@cp -R src/Icons/* $(BUILD_DIR)/Icons/ 2>/dev/null || true
-	@echo "Copied: Icons"
-
-$(BUILD_DIR)/PDEs:
-	@mkdir -p $(BUILD_DIR)/PDEs
-	@cp -R src/PDEs/* $(BUILD_DIR)/PDEs/ 2>/dev/null || true
-	@echo "Copied: PDEs"
-
-$(BUILD_DIR)/ML-1630:
-	@mkdir -p $(BUILD_DIR)/ML-1630
-	@cp -R src/ML-1630/* $(BUILD_DIR)/ML-1630/ 2>/dev/null || true
-	@echo "Copied: Help"
-
-# Build the installer package
-package: $(BUILD_DIR)/Filters/rastertosec_bin \
-         $(BUILD_DIR)/Filters/samsungusb \
-         $(PPD_DST) \
-         $(BUILD_DIR)/Filters/rastertosec \
-         $(BUILD_DIR)/bin/samsung-uninstall \
-         $(BUILD_DIR)/Resources \
-         $(BUILD_DIR)/Icons \
-         $(BUILD_DIR)/PDEs \
-         $(BUILD_DIR)/ML-1630 \
-         $(PACKAGE_DIR)/scripts/postinstall \
-         $(PACKAGE_DIR)/scripts/postuninstall
-	@pkgbuild \
-		--identifier com.samsung.SamsungML1630Driver \
-		--version 2.0.0 \
-		--install-location "/" \
-		--scripts $(PACKAGE_DIR)/scripts \
-		--root $(BUILD_DIR) \
-		$(PACKAGE_DIR)/$(PKG_NAME)
-	@echo "Package created: $(PACKAGE_DIR)/$(PKG_NAME)"
-	@hdiutil create -volname "Samsung ML-1630 Driver" \
-		-format UDZO -srcfolder $(PACKAGE_DIR) \
-		$(PACKAGE_DIR)/$(DMG_NAME) 2>&1 | grep -v "^hdiutil: WARNING" || true
-	@echo "DMG created: $(PACKAGE_DIR)/$(DMG_NAME)"
-	@mkdir -p $(OUTPUT_DIR)
-	@cp $(PACKAGE_DIR)/$(PKG_NAME) $(OUTPUT_DIR)/ 2>/dev/null || true
-	@cp $(PACKAGE_DIR)/$(DMG_NAME) $(OUTPUT_DIR)/ 2>/dev/null || true
-	@cp README.md $(OUTPUT_DIR)/ 2>/dev/null || true
-	@echo "Files copied to $(OUTPUT_DIR)/"
-
-# Sign binaries with Developer ID certificate
-sign:
+# Sign compiled binaries (optional; set CODE_SIGN_ID)
+sign: build
 	@if [ -n "$(CODE_SIGN_ID)" ]; then \
-		codesign -s "$(CODE_SIGN_ID)" -v $(BUILD_DIR)/Filters/rastertosec_bin 2>/dev/null || true; \
-		codesign -s "$(CODE_SIGN_ID)" -v $(BUILD_DIR)/Filters/samsungusb 2>/dev/null || true; \
-		echo "Binaries signed with: $(CODE_SIGN_ID)"; \
+		codesign --force --options runtime -s "$(CODE_SIGN_ID)" -v "$(FILTER_BIN)"; \
+		codesign --force --options runtime -s "$(CODE_SIGN_ID)" -v "$(USB_BIN)"; \
+		echo "Signed binaries with: $(CODE_SIGN_ID)"; \
 	else \
-		echo "Set CODE_SIGN_ID to sign (e.g., make sign CODE_SIGN_ID='Developer ID...')"; \
-		codesign -dv $(BUILD_DIR)/Filters/rastertosec_bin 2>/dev/null || echo "Not signed"; \
+		echo "Set CODE_SIGN_ID='Developer ID Application: ...' to sign binaries."; \
 	fi
 
-# Install to target machine
-install: package
-	@echo "Installing to $(INSTALL_ROOT)..."
-	@mkdir -p $(INSTALL_ROOT)/Filters $(INSTALL_ROOT)/PPD $(INSTALL_ROOT)/bin
-	@cp -f $(BUILD_DIR)/Filters/rastertosec_bin $(INSTALL_ROOT)/Filters/
-	@cp -f $(BUILD_DIR)/Filters/samsungusb $(INSTALL_ROOT)/Filters/
-	@cp -f $(BUILD_DIR)/Filters/rastertosec $(INSTALL_ROOT)/Filters/
-	@cp -f $(BUILD_DIR)/bin/samsung-uninstall $(INSTALL_ROOT)/bin/ 2>/dev/null || true
-	@chmod 755 $(INSTALL_ROOT)/Filters/* $(INSTALL_ROOT)/bin/* 2>/dev/null || true
-	@/usr/sbin/cupsrestart >/dev/null 2>&1 || true
-	@echo "Installed to $(INSTALL_ROOT)"
+# Stage payload and build .pkg + .dmg installer
+package: build
+	@rm -rf $(PACKAGE_DIR)
+	@mkdir -p "$(PACKAGE_DIR)/root/Filters" \
+	          "$(PACKAGE_DIR)/root/PPD" \
+	          "$(PACKAGE_DIR)/root/bin" \
+	          "$(PACKAGE_DIR)/scripts" \
+	          "$(PACKAGE_DIR)/dmg_stage" \
+	          "$(OUTPUT_DIR)"
+	@cp "$(FILTER_BIN)" "$(PACKAGE_DIR)/root/Filters/rastertosec"
+	@chmod 755 "$(PACKAGE_DIR)/root/Filters/rastertosec"
+	@cp "$(USB_BIN)" "$(PACKAGE_DIR)/root/bin/check_usb"
+	@chmod 755 "$(PACKAGE_DIR)/root/bin/check_usb"
+	@cp scripts/samsung-uninstall "$(PACKAGE_DIR)/root/bin/samsung-uninstall"
+	@chmod 755 "$(PACKAGE_DIR)/root/bin/samsung-uninstall"
+	@cp "$(PPD_SRC)" "$(PACKAGE_DIR)/root/PPD/Samsung ML-1630 Series.ppd"
+	@chmod 644 "$(PACKAGE_DIR)/root/PPD/Samsung ML-1630 Series.ppd"
+	@cp scripts/postinstall "$(PACKAGE_DIR)/scripts/postinstall"
+	@chmod 755 "$(PACKAGE_DIR)/scripts/postinstall"
+	@xattr -cr "$(PACKAGE_DIR)/root" "$(PACKAGE_DIR)/scripts" 2>/dev/null || true
+	@COPYFILE_DISABLE=1 pkgbuild \
+		--identifier "$(PKG_ID)" \
+		--version "$(VERSION)" \
+		--install-location "$(INSTALL_ROOT)" \
+		--scripts "$(PACKAGE_DIR)/scripts" \
+		--root "$(PACKAGE_DIR)/root" \
+		"$(OUTPUT_DIR)/$(PKG_NAME)"
+	@cp "$(OUTPUT_DIR)/$(PKG_NAME)" "$(PACKAGE_DIR)/dmg_stage/"
+	@cp README.md "$(PACKAGE_DIR)/dmg_stage/" 2>/dev/null || true
+	@rm -f "$(OUTPUT_DIR)/$(DMG_NAME)"
+	@hdiutil create -volname "Samsung ML-1630 Driver $(VERSION)" \
+		-format UDZO -srcfolder "$(PACKAGE_DIR)/dmg_stage" \
+		"$(OUTPUT_DIR)/$(DMG_NAME)" >/dev/null
+	@echo "Package: $(OUTPUT_DIR)/$(PKG_NAME)"
+	@echo "DMG:     $(OUTPUT_DIR)/$(DMG_NAME)"
 
-# Add printer queue to CUPS
+# Install directly to local machine (run with sudo)
+install: build
+	@echo "Installing Samsung ML-1630 Driver to $(INSTALL_ROOT)..."
+	@mkdir -p "$(INSTALL_ROOT)/Filters" "$(INSTALL_ROOT)/PPD" "$(INSTALL_ROOT)/bin" "$(MACOS_PPD_DIR)"
+	@cp -f "$(FILTER_BIN)" "$(INSTALL_ROOT)/Filters/rastertosec"
+	@cp -f "$(USB_BIN)" "$(INSTALL_ROOT)/bin/check_usb"
+	@cp -f scripts/samsung-uninstall "$(INSTALL_ROOT)/bin/samsung-uninstall"
+	@cp -f "$(PPD_SRC)" "$(INSTALL_ROOT)/PPD/Samsung ML-1630 Series.ppd"
+	@cp -f "$(PPD_SRC)" "$(MACOS_PPD_DIR)/Samsung ML-1630 Series.ppd"
+	@chown -R root:wheel "$(INSTALL_ROOT)"
+	@chmod 755 "$(INSTALL_ROOT)" "$(INSTALL_ROOT)/Filters" "$(INSTALL_ROOT)/PPD" "$(INSTALL_ROOT)/bin"
+	@chmod 755 "$(INSTALL_ROOT)/Filters/rastertosec" "$(INSTALL_ROOT)/bin/check_usb" "$(INSTALL_ROOT)/bin/samsung-uninstall"
+	@chmod 644 "$(INSTALL_ROOT)/PPD/Samsung ML-1630 Series.ppd" "$(MACOS_PPD_DIR)/Samsung ML-1630 Series.ppd"
+	@chown root:wheel "$(MACOS_PPD_DIR)/Samsung ML-1630 Series.ppd"
+	@/bin/launchctl kickstart -k system/org.cups.cupsd >/dev/null 2>&1 || true
+	@echo "Installed successfully."
+
+# Register Samsung ML-1630 queue with CUPS using its native usb:// backend
 add-printer:
-	@sudo lpadmin -p Samsung-ML-1630 -E -m SamsungML1630 -v custom://Samsung-ML-1630
-	@sudo cupsenable Samsung-ML-1630
-	@sudo cupsaccept Samsung-ML-1630
-	@echo "Printer queue 'Samsung-ML-1630' added."
+	@URI="$(DEVICE_URI)"; \
+	if [ -z "$$URI" ]; then \
+		URI="$$(lpinfo -v 2>/dev/null | awk '/usb:\/\/Samsung\/ML-1630/ {print $$2; exit}')"; \
+	fi; \
+	if [ -z "$$URI" ]; then \
+		echo "ERROR: No Samsung ML-1630 USB URI detected via 'lpinfo -v'." >&2; \
+		echo "Connect the printer or pass DEVICE_URI='usb://Samsung/ML-1630%20Series?serial=...'." >&2; \
+		exit 1; \
+	fi; \
+	echo "Registering printer with URI: $$URI"; \
+	sudo lpadmin -p Samsung-ML-1630 -E \
+		-P "$(INSTALL_ROOT)/PPD/Samsung ML-1630 Series.ppd" \
+		-v "$$URI" \
+		-D "Samsung ML-1630 Series"; \
+	sudo cupsenable Samsung-ML-1630; \
+	sudo cupsaccept Samsung-ML-1630; \
+	echo "Printer queue 'Samsung-ML-1630' is ready."
 
-# Test the filter
-test: $(BUILD_DIR)/Filters/rastertosec_bin
-	@echo "Testing filter (y_size=64, 1 band)..."
-	@$(BUILD_DIR)/Filters/rastertosec_bin 1 testuser "Test" 1 2>&1 | head -10 || true
-	@echo "Test complete (check stderr for frames written)"
-
-# Clean build artifacts
 clean:
-	@rm -rf $(PACKAGE_DIR) $(OUTPUT_DIR)/$(PRODUCT_NAME)* $(OUTPUT_DIR)/README.md
-	@echo "Cleaned."
+	@rm -rf $(BUILD_DIR) $(PACKAGE_DIR) $(OUTPUT_DIR)
+	@echo "Cleaned build and package artifacts."
 
-# Show package info
 info:
-	@pkgutil --pkg-info com.samsung.SamsungML1630Driver 2>/dev/null || echo "Not installed"
-	@ls -la $(PACKAGE_DIR)/$(PKG_NAME) 2>/dev/null || echo "Package not built (run: make package)"
+	@pkgutil --pkg-info "$(PKG_ID)" 2>/dev/null || echo "Package not installed via Installer"
+	@ls -lh $(OUTPUT_DIR)/$(PRODUCT_NAME)* 2>/dev/null || echo "No packages built (run: make package)"
 
-# List Samsung printers
 list-printers:
-	@lpstat -p 2>&1 | grep -i samsung || echo "No Samsung printers registered"
+	@lpstat -p 2>&1 | grep -iE "samsung|ml-1630" || echo "No Samsung printers registered"
 
-# Help
 help:
-	@echo "Samsung ML-1630 Driver — Build System"
+	@echo "Samsung ML-1630 Series Driver — macOS ARM64 Build System"
 	@echo ""
 	@echo "Targets:"
-	@echo "  make package          Build installer package and DMG"
-	@echo "  make install          Install to /Library/Printers/SamsungDriverMacO27Port"
-	@echo "  make add-printer      Add printer queue to CUPS"
-	@echo "  make sign             Sign binaries with Developer ID"
-	@echo "  make test             Test the filter"
-	@echo "  make clean            Remove build artifacts"
-	@echo "  make info             Show package status"
-	@echo "  make list-printers    List Samsung printers"
-	@echo ""
-	@echo "Variables:"
-	@echo "  CODE_SIGN_ID=xxx      Code signing certificate name"
+	@echo "  make build          Compile rastertosec filter and check_usb utility"
+	@echo "  make test           Validate PPD and run CUPS Raster -> QPDL v2 tests"
+	@echo "  make package        Build macOS .pkg installer and .dmg image"
+	@echo "  sudo make install   Install driver directly to $(INSTALL_ROOT)"
+	@echo "  make add-printer    Register ML-1630 with CUPS native usb:// backend"
+	@echo "  make sign           Code-sign binaries (requires CODE_SIGN_ID=...)"
+	@echo "  make clean          Remove build, staging, and output directories"
+	@echo "  make info           Show installed package and built artifacts"
+	@echo "  make list-printers  List registered Samsung CUPS queues"

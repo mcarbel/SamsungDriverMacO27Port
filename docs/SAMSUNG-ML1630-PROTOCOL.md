@@ -1,185 +1,107 @@
-# Samsung ML-1630 Custom Protocol — SEC Protocol v2
+# Samsung ML-1630 Protocol Specification — QPDL v2 / SPL-2
 
 ## Overview
 
-Samsung's proprietary binary protocol for laser printers. The ML-1630 expects frames starting with
-the 4-byte magic value **"SEC2"** (0x53 0x45 0x43 0x32) followed by a frame type byte.
+The **Samsung ML-1630 Series** (`VID 0x04E8`, `PID 0x328B`) is a monochrome laser printer speaking **QPDL v2** (Quick Page Description Language, also known as **SPL-2** / Samsung Printer Language v2) over standard **USB Printer Class** bulk transport.
 
-On macOS 27, the device returns `kIOReturnNoDevice` (0xE00002C2) for all standard USB operations
-because it uses a proprietary Samsung protocol instead of standard USB Printer Class Bulk.
+> **Note:** Earlier revisions of this repository attempted to send custom `"SEC2"` frames directly over raw IOKit calls. In Samsung's original macOS driver, `rastertosec` stood for *Samsung Electronics Co.*, and the wire format expected by ML-1630 firmware is standard **PJL + QPDL v2**.
 
 ---
 
-## Frame Format
+## Stream Structure
 
 ```
-+-------------------+---------+------------------+------------------+
-| 4 bytes: "SEC2"   | 1 byte  | 4 bytes (U32)    | variable bytes   |
-| 0x53 0x45 0x43 0x32| FrameType| Length         | Data/Payload     |
-+-------------------+---------+------------------+------------------+
+1. PJL Job Header  (ASCII, ending with "@PJL ENTER LANGUAGE = QPDL\n")
+2. For each page:
+     a. Begin-Page Header (17 bytes, signature 0x00)
+     b. 0..N Band Records (11-byte header 0x0C + 4-byte sub-header + Algo 0x11 data + 4-byte BE checksum)
+     c. End-Page Footer   (3 bytes, signature 0x01)
+3. PJL Job Footer  (0x09 + "\x1b%-12345X")
 ```
+
+---
+
+## 1. PJL Job Header
+
+```
+\x1b%-12345X@PJL DEFAULT SERVICEDATE=YYYYMMDD
+@PJL SET USERNAME="<user>"
+@PJL SET JOBNAME="<title>"
+@PJL SET ECONOMODE=ON|OFF         (optional)
+@PJL SET JAMRECOVERY=ON|OFF
+@PJL SET DUPLEX=OFF
+@PJL SET PAPERTYPE=OFF|NORMAL|THICK|THIN|BOND|CARD|LABEL|OHP|RECYCLED
+@PJL SET ALTITUDE=LOW|HIGH
+@PJL SET DENSITY=1..5
+@PJL SET RET=NORMAL
+@PJL ENTER LANGUAGE = QPDL
+```
+
+---
+
+## 2. QPDL v2 Begin-Page Header (17 bytes)
+
+| Offset | Size | Field | Value (ML-1630) |
+|--------|------|-------|-----------------|
+| `0x00` | 1 | Signature | `0x00` (Begin Page) |
+| `0x01` | 1 | Y Resolution | `yRes / 100` (`6` for 600 DPI) |
+| `0x02` | 2 | Copies | Big-endian 16-bit copy count |
+| `0x04` | 1 | Paper Type | `0`=Letter, `1`=Legal, `2`=A4, `3`=Exec, `11`=B5, `12`=ISOB5, `16`=A5, `17`=A6, `21`=Custom |
+| `0x05` | 2 | Width (300-DPI grid) | Big-endian `ceil(300 * width_pts / 72)` |
+| `0x07` | 2 | Height (300-DPI grid) | Big-endian `ceil(300 * height_pts / 72)` |
+| `0x09` | 1 | Paper Source | `1`=Auto, `2`=Manual, `4`=Tray 1 |
+| `0x0A` | 1 | DocHeaderValue[0] | `0x00` |
+| `0x0B` | 1 | Duplex | `0x01` (Simplex on QPDL v2) |
+| `0x0C` | 1 | Tumble | `0x00` |
+| `0x0D` | 1 | DocHeaderValue[1] | `0x00` |
+| `0x0E` | 1 | QPDL Version | `0x02` |
+| `0x0F` | 1 | Color Planes | `0x01` (Monochrome) |
+| `0x10` | 1 | X Resolution | `xRes / 100` (`6` for 600 DPI, `12` for 1200x600 DPI) |
+
+---
+
+## 3. ML-1630 Band Geometry & Algorithm `0x11`
+
+The ML-1630 requires **FixedBandWidth** (`*eFixedBandWidth: "1"` in the original PPD):
+
+- **Band Height**: `128` scanlines (at 600 / 1200x600 DPI)
+- **Band Width**:
+  - 600 DPI: `4960 px` (`620` bytes/line) → `79,360` raw bytes per band
+  - 1200x600 DPI: `9920 px` (`1240` bytes/line) → `158,720` raw bytes per band
+- **Blank Band Skipping**: Completely white bands are omitted.
+- **Pre-processing for Algorithm `0x11`**:
+  1. Transpose rows into **column-major** order: `band[x_byte * bandHeight + y]`.
+  2. Invert every byte (`~b`, so white = `0xFF`, black = `0x00`).
+
+### Band Record Layout
 
 | Offset | Size | Field | Description |
 |--------|------|-------|-------------|
-| 0 | 4 | Magic | Fixed bytes `0x53 0x45 0x43 0x32` ("SEC2") |
-| 4 | 1 | FrameType | 0x01 Data, 0x02 Command, 0xFF EOP |
-| 5 | 4 | Length | Length of payload in bytes (big-endian) |
-| 9 | N | Payload | Command codes or raster data |
+| `0` | 1 | Signature | `0x0C` (Band) |
+| `1` | 1 | Band Number | 0-based band index (`y0 / bandHeight`) |
+| `2` | 2 | Band Width | Big-endian width in pixels (`4960` or `9920`) |
+| `4` | 2 | Band Height | Big-endian height in lines (`128`) |
+| `6` | 1 | Compression | `0x11` (Algorithm 0x11) |
+| `7` | 4 | Data Size | Big-endian `4 + compSize + 4` |
+| `11` | 4 | Sub-header | Host-endian `0x09ABCDEF` (`EF CD AB 09` on ARM64 LE) |
+| `15` | `compSize` | Payload | Algorithm `0x11` compressed stream |
+| `15 + compSize` | 4 | Checksum | Big-endian 32-bit byte sum of sub-header + payload |
+
+### Algorithm `0x11` Payload Format
+
+1. `uint32_t uncompSize` (host-endian LE, matching `0x09ABCDEF` sub-header)
+2. `uint16_t ptrTable[64]` (64 host-endian LE backward match offsets; always includes `1`)
+3. `uint8_t rawPrefix[uncompSize]`
+4. Token stream until `bandSize` bytes are reconstructed:
+   - **Literal run** (`ctrl < 0x80`): copy `ctrl + 1` literal bytes (`1..128`).
+   - **Back-reference** (`ctrl >= 0x80`, followed by `b1`):
+     - `len = ((ctrl & 0x7F) | ((b1 & 0xC0) << 1)) + 3` (`3..514`)
+     - `offset = ptrTable[b1 & 0x3F]`
+     - Copy `len` bytes from `out[w - offset]`.
 
 ---
 
-## Frame Types
+## 4. End-Page & End-Document
 
-| Value | Name | Description |
-|-------|------|-------------|
-| `0x01` | **Data** | Contains halftoned raster image data (1-bit pixels) |
-| `0x02` | **Command** | Printer control commands (init, paper size, resolution, etc.) |
-| `0xFF` | **EOP** | End-of-page marker |
-
----
-
-## Samsung Vendor Command Codes (0x50–0x58)
-
-The payload of a Command frame (type 0x02) contains Samsung-specific command codes:
-
-| Code | Function | Example Payload |
-|------|----------|-----------------|
-| `0x50` | **MSC Protocol** | Bulk-only transport initialization |
-| `0x51` | **GetStatus** | Query printer state (paper, toner, errors) |
-| `0x52` | **SetPaper** | Set paper size (A4, Letter, A5, etc.) |
-| `0x53` | **SetResolution** | Set print resolution (600/1200 dpi) |
-| `0x54` | **ClearBuffer** | Clear print buffer |
-| `0x55` | **Feed** | Paper feed (1 line) |
-| `0x56` | **Eject** | Eject paper |
-| `0x57` | **GetID** | Get printer identity |
-| `0x58` | **StartPrint** | Begin print job |
-
----
-
-## Example Frames
-
-### Command Frame (0x02) — Example: SetResolution 600dpi
-
-```
-53 45 43 32  02  00 00 00 08  53  45  02  01  00  00  00  00
-| SEC2  |Cmd |   Len=8       |0x53|0x45|Res|Pap|   | CRC32? |
-| Magic |Type | (4 bytes BE)  |Cmd |Data...              |
-```
-
-### Data Frame (0x01) — Empty (no page data yet)
-
-```
-53 45 43 32  01  00 00 00 00  00  00  00  00
-| SEC2  |Data|   Len=0       | (empty)            |
-| Magic |Type | (4 bytes BE)  |                    |
-```
-
-### EOP Frame (0xFF) — End of page
-
-```
-53 45 43 32  FF  00 00 00 00  00  00  00  00
-| SEC2  |EOP |   Len=0       | (empty)            |
-| Magic |Type | (4 bytes BE)  |                    |
-```
-
----
-
-## Device Details
-
-```
-Vendor ID:    0x04E8 (Samsung)
-Product ID:   0x328B
-Serial:       4521BFFQ900181J
-Endpoints:    2 (1 IN bulk 0x81, 1 OUT bulk 0x02)
-Interface:    0 (USB Printer Class — but custom protocol)
-Configuration: 1
-```
-
----
-
-## The macOS 27 Problem
-
-On macOS 27, the ML-1630 returns **`kIOReturnNoDevice` (0xE00002C2)** for **all 5 write strategies**:
-
-1. Device WritePipe (selector 4)
-2. Interface WritePipe (selector 4)
-3. DeviceRequest + Samsung code 0x50
-4. DeviceRequest + Samsung code 0x51
-5. DeviceRequest + Samsung code 0x52
-
-All strategies return `0xE00002C2` — the printer IS physically connected (discovered by VID=0x04E8)
-but it doesn't respond to standard USB operations.
-
-### Root Causes
-
-1. The old `IOServiceWrite()` function was a Samsung-specific IOKit extension that bypassed
-   standard USB class handling
-2. macOS 27's `IOUSBHostInterface` class **does not expose a write pipe** for this printer model
-3. The ML-1630 doesn't follow standard **USB Printer Class Bulk** — it uses a **proprietary
-   Samsung protocol** that requires the custom `IOServiceWrite` path
-4. The device reports itself as "detached" to every USB class method
-
----
-
-## Current Workaround (v2)
-
-The `samsungusb` filter implements a **multi-strategy fallback** that tries 5 different USB write
-methods before giving up:
-
-```c
-// Strategy 1: Device WritePipe (primary path)
-IOConnectCallMethod(g_conn, 4, {1, 2}, 2, data, len, ...)
-
-// Strategy 2: Interface WritePipe (backup path, tries 3 pipe numbers)
-IOConnectCallMethod(g_if_conn, 4, {ifNum, pipe}, 4, data, len, ...)
-
-// Strategy 3: DeviceRequest with Samsung code 0x50 (MSC Protocol)
-IOConnectCallMethod(g_conn, 1, {0, 0}, 2, &req, sizeof(req), ...)
-
-// Strategy 4: DeviceRequest with Samsung code 0x51 (GetStatus)
-IOConnectCallMethod(g_conn, 1, {0, 0}, 2, &req, sizeof(req), ...)
-
-// Strategy 5: DeviceRequest with Samsung code 0x52 (SetPaper)
-IOConnectCallMethod(g_conn, 1, {0, 0}, 2, &req, sizeof(req), ...)
-```
-
-If all 5 strategies fail, the filter outputs a diagnostic message:
-
-```
-samsungusb: write error: all strategies failed (device in NoDevice state)
-  This is expected for Samsung ML-1630 on macOS 27 — the device uses a
-  custom binary protocol that doesn't follow standard USB control transfers.
-  The SEC frames are sent via the best available path (IOConnectCallMethod).
-```
-
----
-
-## Future Work
-
-1. **Sniff USB traffic on Windows** — Use USBPcap or Wireshark to capture exact SEC2 frames
-2. **Reverse-engineer old driver** — Hex dump `secuspl.dll` / `secmon.dll` from Windows driver
-3. **Custom kernel extension** — Wrap `IOServiceWrite` and log every call with parameters
-4. **Compare with similar models** — Samsung SL-M2625 may use the same protocol family
-5. **Find initialization sequence** — Determine exact SEC2 command sequence (0x50–0x58 order)
-   to bring the device out of "detached" state on macOS 27
-
----
-
-## Code Reference
-
-See `src/Filters/samsungusb.c`:
-- `find_device()` — discovers Samsung ML-1630 (VID=0x04E8) and pre-scans interface number
-- `open_device()` — opens both device and interface connections
-- `send_frame()` — tries 5 write strategies in fallback order
-- `write_via_device()` — primary path: Device WritePipe (selector 4)
-- `write_via_interface()` — backup path: Interface WritePipe (selector 4)
-- `write_via_control_request()` — Samsung codes 0x50, 0x51, 0x52 via DeviceRequest/ControlRequest
-- `ensure_interface_open()` — lazily opens interface connection for backup path
-
----
-
-## Related Documentation
-
-- `docs/USB-WRITE-LIMITATION.md` — Full investigation results and test matrix
-- `src/Filters/rastertosec.c` — CUPS filter: CUPS raster → SEC2 frames
-- `src/PPD/Samsung ML-1630 Series.ppd` — Printer description (PPD 4.3)
+- **End-Page (3 bytes)**: `0x01`, `copies >> 8`, `copies & 0xFF`
+- **End-Document (10 bytes)**: `0x09` followed by `\x1b%-12345X`

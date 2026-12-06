@@ -1,211 +1,197 @@
+/*
+ * check_usb — Samsung ML-1630 USB Connection Diagnostic Utility (macOS ARM64)
+ *
+ * Inspects connected Samsung ML-1630 USB printers via IOKit (IOUSBHostDevice)
+ * and prints device metadata and CUPS setup guidance.
+ *
+ * Usage: check_usb [--serial SERIAL]
+ */
+
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
-#include <IOKit/usb/IOUSBLib.h>
 
-int main(int argc, char *argv[]) {
-    io_iterator_t iterator = MACH_PORT_NULL;
-    io_service_t service = MACH_PORT_NULL;
-    int found = 0;
-    uint16_t vendor = 0x04E8;  // Samsung
-    uint16_t product = 0x328B; // ML-1630
-    
+#define SAMSUNG_VENDOR_ID  0x04E8U
+#define ML1630_PRODUCT_ID  0x328BU
+
+static bool read_cf_string_prop(io_service_t service, CFStringRef key,
+                                char *buf, size_t buf_size)
+{
+    CFTypeRef ref = IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0);
+    if (!ref) {
+        return false;
+    }
+    bool ok = false;
+    if (CFGetTypeID(ref) == CFStringGetTypeID()) {
+        ok = CFStringGetCString((CFStringRef)ref, buf, (CFIndex)buf_size,
+                                kCFStringEncodingUTF8);
+    }
+    CFRelease(ref);
+    return ok;
+}
+
+static bool read_cf_int_prop(io_service_t service, CFStringRef key, int32_t *out)
+{
+    CFTypeRef ref = IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0);
+    if (!ref) {
+        return false;
+    }
+    bool ok = false;
+    if (CFGetTypeID(ref) == CFNumberGetTypeID()) {
+        ok = CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt32Type, out);
+    }
+    CFRelease(ref);
+    return ok;
+}
+
+int main(int argc, char *argv[])
+{
+    const char *filter_serial = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--serial") == 0 && i + 1 < argc) {
+            filter_serial = argv[++i];
+        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            printf("Usage: %s [--serial SERIAL]\n", argv[0]);
+            return 0;
+        } else {
+            fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            return 1;
+        }
+    }
+
     printf("========================================\n");
     printf("  Samsung ML-1630 USB Connection Report\n");
     printf("========================================\n\n");
-    
-    CFMutableDictionaryRef matchingDict = IOServiceMatching("IOUSBDevice");
-    if (!matchingDict) {
-        fprintf(stderr, "IOServiceMatching failed\n");
+
+    CFMutableDictionaryRef matching = IOServiceMatching("IOUSBHostDevice");
+    if (!matching) {
+        fprintf(stderr, "ERROR: IOServiceMatching(\"IOUSBHostDevice\") failed\n");
         return 1;
     }
-    
-    CFNumberRef vNum = CFNumberCreate(NULL, kCFNumberSInt16Type, &vendor);
-    CFNumberRef pNum = CFNumberCreate(NULL, kCFNumberSInt16Type, &product);
-    CFDictionarySetValue(matchingDict, CFSTR("idVendor"), vNum);
-    CFDictionarySetValue(matchingDict, CFSTR("idProduct"), pNum);
-    
-    CFStringRef serialCF = CFStringCreateWithCString(NULL, "4521BFFQ900181J", kCFStringEncodingASCII);
-    CFDictionarySetValue(matchingDict, CFSTR("USB Serial Number"), serialCF);
-    
-    kern_return_t err = IOServiceGetMatchingServices(kIOMainPortDefault, matchingDict, &iterator);
-    if (err != kIOReturnSuccess) {
-        printf("No matching USB devices found (error: 0x%08X)\n", err);
-        CFRelease(serialCF);
-        CFRelease(vNum);
-        CFRelease(pNum);
+
+    io_iterator_t iter = MACH_PORT_NULL;
+    kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "ERROR: IOServiceGetMatchingServices failed (0x%08X)\n", (unsigned)kr);
         return 1;
     }
-    
-    printf("Searching for: VID=0x04E8 PID=0x328B Serial=4521BFFQ900181J\n\n");
-    
-    while ((service = IOIteratorNext(iterator))) {
+
+    int found = 0;
+    io_service_t service;
+
+    while ((service = IOIteratorNext(iter)) != MACH_PORT_NULL) {
+        int32_t vid = 0, pid = 0;
+        if (!read_cf_int_prop(service, CFSTR("idVendor"), &vid) ||
+            (uint16_t)vid != SAMSUNG_VENDOR_ID) {
+            IOObjectRelease(service);
+            continue;
+        }
+
+        read_cf_int_prop(service, CFSTR("idProduct"), &pid);
+        if ((uint16_t)pid != ML1630_PRODUCT_ID) {
+            IOObjectRelease(service);
+            continue;
+        }
+
+        char serial[256] = "(unknown)";
+        read_cf_string_prop(service, CFSTR("USB Serial Number"), serial, sizeof(serial));
+
+        /* Strip trailing '.' when comparing against --serial */
+        char serial_clean[256];
+        snprintf(serial_clean, sizeof(serial_clean), "%s", serial);
+        size_t slen = strlen(serial_clean);
+        if (slen > 0 && serial_clean[slen - 1] == '.') {
+            serial_clean[slen - 1] = '\0';
+        }
+
+        if (filter_serial && strcmp(serial_clean, filter_serial) != 0 &&
+            strcmp(serial, filter_serial) != 0) {
+            IOObjectRelease(service);
+            continue;
+        }
+
         found++;
         printf("=== Device #%d ===\n", found);
-        
-        CFStringRef prop;
-        CFNumberRef num;
-        
-        prop = (CFStringRef)IORegistryEntryCreateCFProperty(service, CFSTR("USB Product Name"), kCFAllocatorDefault, 0);
-        if (prop) {
-            char buf[256];
-            CFStringGetCString(prop, buf, sizeof(buf), kCFStringEncodingUTF8);
-            printf("  Product Name: %s\n", buf);
-            CFRelease(prop);
+
+        char prod[256] = "(unknown)";
+        char vendor[256] = "(unknown)";
+        read_cf_string_prop(service, CFSTR("USB Product Name"), prod, sizeof(prod));
+        read_cf_string_prop(service, CFSTR("USB Vendor Name"), vendor, sizeof(vendor));
+
+        printf("  Product Name:  %s\n", prod);
+        printf("  Vendor:        %s (0x%04X)\n", vendor, (unsigned)(uint16_t)vid);
+        printf("  Product ID:    0x%04X\n", (unsigned)(uint16_t)pid);
+        printf("  Serial Number: %s\n", serial);
+
+        int32_t val = 0;
+        if (read_cf_int_prop(service, CFSTR("kUSBAddress"), &val) ||
+            read_cf_int_prop(service, CFSTR("USB Address"), &val)) {
+            printf("  USB Address:   %d\n", val);
         }
-        
-        prop = (CFStringRef)IORegistryEntryCreateCFProperty(service, CFSTR("USB Vendor Name"), kCFAllocatorDefault, 0);
-        if (prop) {
-            char buf[256];
-            CFStringGetCString(prop, buf, sizeof(buf), kCFStringEncodingUTF8);
-            printf("  Vendor: %s\n", buf);
-            CFRelease(prop);
-        }
-        
-        prop = (CFStringRef)IORegistryEntryCreateCFProperty(service, CFSTR("USB Serial Number"), kCFAllocatorDefault, 0);
-        if (prop) {
-            char buf[256];
-            CFStringGetCString(prop, buf, sizeof(buf), kCFStringEncodingUTF8);
-            printf("  Serial: %s\n", buf);
-            CFRelease(prop);
-        }
-        
-        num = (CFNumberRef)IORegistryEntryCreateCFProperty(service, CFSTR("kUSBAddress"), kCFAllocatorDefault, 0);
-        if (num) {
-            UInt8 addr;
-            CFNumberGetValue(num, kCFNumberSInt8Type, &addr);
-            printf("  USB Address: %d\n", addr);
-            CFRelease(num);
-        }
-        
-        num = (CFNumberRef)IORegistryEntryCreateCFProperty(service, CFSTR("Device Speed"), kCFAllocatorDefault, 0);
-        if (num) {
-            SInt32 speed;
-            CFNumberGetValue(num, kCFNumberSInt32Type, &speed);
-            printf("  Device Speed: %d", speed);
-            switch(speed) {
-                case 0: printf(" (Low Speed - 1.5 Mbps)"); break;
-                case 1: printf(" (Full Speed - 12 Mbps)"); break;
-                case 2: printf(" (High Speed - 480 Mbps)"); break;
-                case 3: printf(" (SuperSpeed - 5 Gbps)"); break;
-                default: printf(" (unknown)"); break;
+        if (read_cf_int_prop(service, CFSTR("USBSpeed"), &val)) {
+            const char *spd = "unknown";
+            switch (val) {
+                case 1: spd = "Low Speed (1.5 Mbps)"; break;
+                case 2: spd = "Full Speed (12 Mbps)"; break;
+                case 3: spd = "High Speed (480 Mbps)"; break;
+                case 4: spd = "SuperSpeed (5 Gbps)"; break;
+                case 5: spd = "SuperSpeed+ (10 Gbps)"; break;
+                default: break;
             }
-            printf("\n");
-            CFRelease(num);
-        }
-        
-        num = (CFNumberRef)IORegistryEntryCreateCFProperty(service, CFSTR("bMaxPacketSize0"), kCFAllocatorDefault, 0);
-        if (num) {
-            UInt8 mps;
-            CFNumberGetValue(num, kCFNumberSInt8Type, &mps);
-            printf("  Max Packet Size 0: %d bytes\n", mps);
-            CFRelease(num);
-        }
-        
-        num = (CFNumberRef)IORegistryEntryCreateCFProperty(service, CFSTR("kUSBCurrentConfiguration"), kCFAllocatorDefault, 0);
-        if (num) {
-            UInt8 cfg;
-            CFNumberGetValue(num, kCFNumberSInt8Type, &cfg);
-            printf("  Configuration: %d\n", cfg);
-            CFRelease(num);
-        }
-        
-        num = (CFNumberRef)IORegistryEntryCreateCFProperty(service, CFSTR("bDeviceClass"), kCFAllocatorDefault, 0);
-        if (num) {
-            UInt8 dc;
-            CFNumberGetValue(num, kCFNumberSInt8Type, &dc);
-            printf("  Device Class: %d", dc);
-            switch(dc) {
-                case 0: printf(" (Device-specified)"); break;
-                case 6: printf(" (Image/Printer)"); break;
-                case 9: printf(" (Hub)"); break;
-                default: printf(" (0x%02X)", dc); break;
+            printf("  Device Speed:  %d (%s)\n", val, spd);
+        } else if (read_cf_int_prop(service, CFSTR("Device Speed"), &val)) {
+            const char *spd = "unknown";
+            switch (val) {
+                case 0: spd = "Low Speed (1.5 Mbps)"; break;
+                case 1: spd = "Full Speed (12 Mbps)"; break;
+                case 2: spd = "High Speed (480 Mbps)"; break;
+                case 3: spd = "SuperSpeed (5 Gbps)"; break;
+                default: break;
             }
-            printf("\n");
-            CFRelease(num);
+            printf("  Device Speed:  %d (%s)\n", val, spd);
         }
-        
-        num = (CFNumberRef)IORegistryEntryCreateCFProperty(service, CFSTR("bDeviceProtocol"), kCFAllocatorDefault, 0);
-        if (num) {
-            UInt8 dp;
-            CFNumberGetValue(num, kCFNumberSInt8Type, &dp);
-            printf("  Device Protocol: 0x%02X\n", dp);
-            CFRelease(num);
+        if (read_cf_int_prop(service, CFSTR("kUSBCurrentConfiguration"), &val)) {
+            printf("  Configuration: %d\n", val);
         }
-        
-        num = (CFNumberRef)IORegistryEntryCreateCFProperty(service, CFSTR("bDeviceSubClass"), kCFAllocatorDefault, 0);
-        if (num) {
-            UInt8 dsu;
-            CFNumberGetValue(num, kCFNumberSInt8Type, &dsu);
-            printf("  Device SubClass: 0x%02X\n", dsu);
-            CFRelease(num);
-        }
-        
-        CFDictionaryRef powerDict = (CFDictionaryRef)IORegistryEntryCreateCFProperty(service, CFSTR("IOPowerManagement"), kCFAllocatorDefault, 0);
-        if (powerDict) {
-            int devState = 0, currState = 0;
-            const void *devVal, *currVal;
-            if (CFDictionaryGetValueIfPresent(powerDict, CFSTR("DevicePowerState"), &devVal)) {
-                CFNumberGetValue((CFNumberRef)devVal, kCFNumberIntType, &devState);
-                printf("  Device Power State: %d", devState);
-                switch(devState) {
-                    case 0: printf(" (S0 - Full Power)"); break;
-                    case 1: printf(" (S1 - Low Power)"); break;
-                    case 2: printf(" (S2 - Wake on Connect)"); break;
-                    case 3: printf(" (S3 - Wake on Activity)"); break;
-                    case 4: printf(" (S4 - Off)"); break;
-                    default: printf(" (unknown)"); break;
-                }
-                printf("\n");
-            }
-            if (CFDictionaryGetValueIfPresent(powerDict, CFSTR("CurrentPowerState"), &currVal)) {
-                CFNumberGetValue((CFNumberRef)currVal, kCFNumberIntType, &currState);
-                printf("  Current Power State: %d\n", currState);
-            }
-            CFRelease(powerDict);
-        }
-        
-        printf("\n");
-        
-        // Try to open the device
-        io_connect_t conn = 0;
-        kern_return_t kerr = IOServiceOpen(service, mach_task_self(), 0, &conn);
-        if (kerr == kIOReturnSuccess) {
-            printf("  [OK] IOServiceOpen succeeded (conn=%u)\n", conn);
-            printf("  Device is accessible via IOKit\n");
-            
-            // Print transfer types available
-            prop = (CFStringRef)IORegistryEntryCreateCFProperty(service, CFSTR("bNumEndpoints"), kCFAllocatorDefault, 0);
-            if (prop) {
-                char buf[64];
-                CFStringGetCString(prop, buf, sizeof(buf), kCFStringEncodingASCII);
-                printf("  Endpoints: %s\n", buf);
-                CFRelease(prop);
-            }
-            
-            IOServiceClose(conn);
-        } else {
-            printf("  [WARN] IOServiceOpen failed: 0x%08X\n", kerr);
-            switch(kerr) {
-                case kIOReturnNoDevice: printf("    -> Device detached (expected - printer may be sleeping)\n"); break;
-                default: printf("    -> Error code: 0x%08X\n", kerr); break;
+
+        CFTypeRef pm = IORegistryEntryCreateCFProperty(service, CFSTR("IOPowerManagement"),
+                                                       kCFAllocatorDefault, 0);
+        if (pm && CFGetTypeID(pm) == CFDictionaryGetTypeID()) {
+            const void *curr_val = NULL;
+            if (CFDictionaryGetValueIfPresent((CFDictionaryRef)pm,
+                                              CFSTR("CurrentPowerState"), &curr_val) &&
+                CFGetTypeID(curr_val) == CFNumberGetTypeID()) {
+                int32_t ps = 0;
+                CFNumberGetValue((CFNumberRef)curr_val, kCFNumberSInt32Type, &ps);
+                printf("  Power State:   %d\n", ps);
             }
         }
-        
-        printf("\n");
+        if (pm) {
+            CFRelease(pm);
+        }
+
+        printf("\n  CUPS USB Backend:\n");
+        printf("    Run `lpinfo -v | grep -i samsung` to get the exact usb:// URI.\n");
+        printf("    CUPS communicates directly over standard USB Printer Class (Class 7).\n\n");
+
         IOObjectRelease(service);
     }
-    
-    CFRelease(serialCF);
-    CFRelease(vNum);
-    CFRelease(pNum);
-    
-    if (!found) {
-        printf("No matching USB devices found.\n");
+
+    IOObjectRelease(iter);
+
+    if (found == 0) {
+        printf("No Samsung ML-1630 (VID=0x%04X, PID=0x%04X) detected.\n",
+               SAMSUNG_VENDOR_ID, ML1630_PRODUCT_ID);
+        if (filter_serial) {
+            printf("  (filtered by serial: %s)\n", filter_serial);
+        }
+        return 1;
     }
-    
-    IOObjectRelease(iterator);
-    return found;
+
+    return 0;
 }

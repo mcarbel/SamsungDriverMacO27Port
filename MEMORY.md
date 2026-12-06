@@ -1,2 +1,3 @@
-- [Samsung ML-1630 Custom Protocol](docs/SAMSUNG-ML1630-PROTOCOL.md) — SEC Protocol v2 frame format, vendor codes (0x50–0x58), macOS 27 workaround
-- [USB Write Limitation](docs/USB-WRITE-LIMITATION.md) — Full investigation results, exhaustive selector scan (0–500), root cause analysis, 5-strategy fallback
+- [Samsung ML-1630 QPDL v2 / SPL-2 Protocol](docs/SAMSUNG-ML1630-PROTOCOL.md) — PJL + QPDL v2 page/band headers, FixedBandWidth geometry, and Algorithm 0x11 compression
+- [USB Transport Resolution](docs/USB-WRITE-LIMITATION.md) — Root cause of previous `kIOReturnNoDevice` errors and migration to CUPS native `usb://` backend
+- [Driver Features](docs/FEATURES.md) — Supported resolutions, paper sizes, PJL options, and verification suite

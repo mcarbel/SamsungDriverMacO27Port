@@ -1,4 +1,0 @@
-#!/bin/sh
-# Samsung ML-1630 CUPS Filter — Wrapper with USB support
-export SAMSUNG_USB_SERIAL="${SAMSUNG_USB_SERIAL:-4521BFFQ900181J}"
-exec /Library/Printers/SamsungDriverMacO27Port/Filters/rastertosec_bin "$@"
