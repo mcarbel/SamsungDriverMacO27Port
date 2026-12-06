@@ -1,0 +1,65 @@
+#!/bin/sh
+# Samsung ML-1630 Driver — macOS Package Post-Install Script
+# Payload is installed by pkgbuild into /Library/Printers/SamsungDriverMacO27Port.
+# This script normalizes CUPS-required ownership/permissions, registers the PPD
+# in macOS's standard CUPS PPD directory, and restarts cupsd.
+
+set -e
+
+INSTALL_ROOT="/Library/Printers/SamsungDriverMacO27Port"
+FILTERS_DIR="$INSTALL_ROOT/Filters"
+PPD_DIR="$INSTALL_ROOT/PPD"
+BIN_DIR="$INSTALL_ROOT/bin"
+PPD_NAME="Samsung ML-1630 Series.ppd"
+MACOS_PPD_DIR="/Library/Printers/PPDs/Contents/Resources"
+
+echo "=== Configuring Samsung ML-1630 Driver ==="
+
+if [ ! -d "$INSTALL_ROOT" ]; then
+    echo "ERROR: Expected installation root not found at $INSTALL_ROOT" >&2
+    exit 1
+fi
+
+# CUPS requires strict root:wheel ownership and non-writable group/other bits
+chown -R root:wheel "$INSTALL_ROOT"
+find "$INSTALL_ROOT" -type d -exec chmod 755 {} \;
+
+# Executables: 755
+for exe in "$FILTERS_DIR/rastertosec" "$BIN_DIR/check_usb" "$BIN_DIR/samsung-uninstall"; do
+    if [ -f "$exe" ]; then
+        chown root:wheel "$exe"
+        chmod 755 "$exe"
+        echo "  [OK] $(basename "$exe") (root:wheel, 755)"
+    fi
+done
+
+# Data files (PPD): 644
+if [ -f "$PPD_DIR/$PPD_NAME" ]; then
+    chown root:wheel "$PPD_DIR/$PPD_NAME"
+    chmod 644 "$PPD_DIR/$PPD_NAME"
+    echo "  [OK] $PPD_NAME (root:wheel, 644)"
+
+    # Also copy PPD to macOS's standard CUPS model directory
+    mkdir -p "$MACOS_PPD_DIR"
+    cp -f "$PPD_DIR/$PPD_NAME" "$MACOS_PPD_DIR/$PPD_NAME"
+    chown root:wheel "$MACOS_PPD_DIR/$PPD_NAME"
+    chmod 644 "$MACOS_PPD_DIR/$PPD_NAME"
+    echo "  [OK] Registered PPD in $MACOS_PPD_DIR"
+fi
+
+# Restart CUPS so it picks up the new filter and PPD
+if /bin/launchctl kickstart -k system/org.cups.cupsd >/dev/null 2>&1; then
+    echo "  [OK] CUPS restarted via launchctl"
+elif [ -x /usr/sbin/cupsrestart ]; then
+    /usr/sbin/cupsrestart >/dev/null 2>&1 || true
+    echo "  [OK] CUPS restarted"
+else
+    echo "  [INFO] Restart CUPS if needed: sudo launchctl kickstart -k system/org.cups.cupsd"
+fi
+
+echo ""
+echo "Installation complete."
+echo "  Location: $INSTALL_ROOT"
+echo "  Find URI: lpinfo -v | grep -i samsung"
+echo "  Add queue: sudo lpadmin -p Samsung-ML-1630 -E -P \"$PPD_DIR/$PPD_NAME\" -v \"<usb-uri>\""
+exit 0

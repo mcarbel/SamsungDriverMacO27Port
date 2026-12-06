@@ -1,37 +1,21 @@
-# Build artifacts
+# Build & packaging outputs
+build/
+_package/
+output/
 *.o
-*.dSYM
+*.dSYM/
+*.pkg
+*.dmg
+
+# Compiled binaries inside src/
+src/Filters/rastertosec
+src/Utils/check_usb
+tests/test_qpdl
+
+# Editor / OS clutter
+.DS_Store
 *~
 *.swp
 *.swo
-*core
-
-# Compiled binaries in src (keep output/ binaries separate)
-src/Filters/rastertosec
-src/Filters/samsungusb
-src/Filters/*.dSYM
-
-# Test files
-/tmp/test_*
-/tmp/gen*
-/tmp/small_raster*
-/tmp/usb_*
-/tmp/test_*
-/tmp/gen_raster*
-/tmp/test_raster.dat
-/tmp/test_output.sec
-/tmp/test_stderr.txt
-/tmp/test_sec.bin
-/tmp/test_stdout.bin
-/tmp/test_usb_data.bin
-
-# Install script output directory (optional - for non-standard installs)
-$PREFIX/
-
-# macOS
-.DS_Store
 *.pyc
-
-# Build intermediate
-build/
-obj/
+core

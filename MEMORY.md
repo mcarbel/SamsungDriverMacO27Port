@@ -1,0 +1,3 @@
+- [Samsung ML-1630 QPDL v2 / SPL-2 Protocol](docs/SAMSUNG-ML1630-PROTOCOL.md) — PJL + QPDL v2 page/band headers, FixedBandWidth geometry, and Algorithm 0x11 compression
+- [USB Transport Resolution](docs/USB-WRITE-LIMITATION.md) — Root cause of previous `kIOReturnNoDevice` errors and migration to CUPS native `usb://` backend
+- [Driver Features](docs/FEATURES.md) — Supported resolutions, paper sizes, PJL options, and verification suite

@@ -1,847 +1,974 @@
 /*
- * rastertosec — Samsung ML-1630 Series CUPS Filter for macOS 27
+ * rastertosec — Samsung ML-1630 Series CUPS Raster to QPDL/SPL-2 Filter
  *
- * Converts CUPS raster data to Samsung SEC (Secure) protocol frames
- * and writes them to stdout for USB raw device transmission.
+ * Native Apple Silicon (ARM64) CUPS filter for macOS.
+ * Reads standard CUPS Raster v2 pages via libcupsimage (cupsRaster*) and
+ * writes PJL + QPDL v2 (Algorithm 0x11) output to stdout for delivery by
+ * CUPS's built-in USB backend (usb://Samsung/ML-1630...).
  *
- * Architecture: ARM64 (Apple Silicon) native
- * Compiler: clang/llvm with -arch arm64e
- * Dependencies: libc, Math (halftone lookup tables)
+ * Usage (invoked by CUPS):
+ *   rastertosec job-id user title copies options [file]
  *
- * Usage: rastertosec <job_id> <user> <title> <copies> <options>
- *   stdin  → CUPS raster data (piped from CUPS)
- *   stdout → Binary SEC frames (piped to USB device or debug file)
- *
- * Samsung ML-1630 Specification:
- *   - Monochrome laser printer, up to 16 ppm
- *   - USB Printing Class (USB Print Class)
- *   - SEC Protocol Version 2
- *   - Max resolution: 1200x600 (mapped to 600x600 raster)
- *   - Band height: 64 or 128 scanlines
- *   - Grayscale 8-bit → 1-bit halftone conversion
+ * Wire protocol (Samsung ML-1630, QPDL v2 / SPL-2):
+ *   1. PJL job header ending with "@PJL ENTER LANGUAGE = QPDL\n"
+ *   2. For each page:
+ *        - 17-byte QPDL v2 Begin-Page header (signature 0x00, 300-DPI grid)
+ *        - Non-empty 128-line bands (FixedBandWidth: 620 B @ 600 DPI,
+ *          1240 B @ 1200x600 DPI), column-major, inverted, compressed with
+ *          QPDL Algorithm 0x11, framed with 11-byte band header (0x0C),
+ *          4-byte endianness sub-header (0x09ABCDEF LE), and 4-byte BE sum
+ *        - 3-byte QPDL End-Page footer (signature 0x01 + copies BE16)
+ *   3. PJL job footer: 0x09 + "\x1b%-12345X"
  */
 
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdint.h>
+#include <time.h>
 #include <unistd.h>
-#include <errno.h>
-#include <libgen.h>
 
-/* ============================================================
- * CUPS Raster Format (cups-raster)
- * ============================================================
- * Header: 20 bytes, then pixel data follows
- * Pixel layout: 1 byte per channel (8-bit grayscale = 1 byte/pixel)
- */
+#include <cups/cups.h>
+#include <cups/raster.h>
+
+/* QPDL v2 protocol constants for Samsung ML-1630 */
+#define QPDL_VERSION             2U
+#define QPDL_SIG_BEGIN_PAGE      0x00U
+#define QPDL_SIG_END_PAGE        0x01U
+#define QPDL_SIG_END_DOC         0x09U
+#define QPDL_SIG_BAND            0x0CU
+#define QPDL_ALGO_0X11           0x11U
+#define QPDL_SUBHDR_MAGIC        0x09ABCDEFU
+
+/* Algorithm 0x11 compression constants */
+#define ALGO11_SAMPLE_RATE       0x800U /* 2048 */
+#define ALGO11_TABLE_SIZE        0x40U  /* 64 offset entries */
+#define ALGO11_MAX_LITERAL       0x80U  /* 128 raw bytes per run */
+#define ALGO11_MAX_MATCH         0x202U /* 514 bytes max match */
+#define ALGO11_MIN_MATCH         0x03U  /* 3 bytes min match */
+#define ALGO11_COMPRESS_FLAG     0x80U
+
+/* ML-1630 hardware geometry */
+#define ML1630_FIXED_WIDTH_600   4960U  /* 620 bytes at 600 DPI */
+#define ML1630_BAND_HEIGHT_600   128U
+#define ML1630_BAND_HEIGHT_300   64U
+
 typedef struct {
-    uint32_t signature;      /* 0x72617332 = "ras2" */
-    uint32_t version;        /* 2 = CUPS raster version 2 */
-    uint32_t length;         /* Total job length in bytes */
-    uint16_t format;         /* Format/encoding (0 = raw pixel) */
-    uint16_t buffers;        /* Number of buffers (color channels) */
-    uint32_t depth;          /* Bits per pixel */
-    uint32_t spacing;        /* Pixel spacing (0 = packed) */
-    uint16_t x_size;         /* Page width in pixels */
-    uint16_t y_size;         /* Page height in pixels */
-    uint16_t copies;         /* Number of copies */
-    uint16_t collate;        /* Collate flag */
-    uint16_t cut_copy;       /* Cut/copy flag */
-    uint16_t media_type;     /* Media type code */
-    uint16_t doc_type;       /* Document type code */
-    uint8_t  title[128];     /* Job title */
-    /* Floating point fields follow (aligned) */
-    float    margins[5];     /* Page margins (unused) */
-    float    font;           /* Font size (unused) */
-    float    source;         /* Paper source (unused) */
-    float    tray_layout;    /* Tray layout (unused) */
-    float    landscape;      /* Rotation angle */
-    float    papercut;       /* PageArea (unused) */
-    uint32_t num_strings;    /* Number of job attributes */
-    /* Strings follow as key=value pairs */
-} cups_raster_header_t;
+    int density;              /* 1..5, default 3 */
+    int toner_save;           /* -1=printer default, 0=off, 1=on */
+    int altitude_high;        /* 0=LOW, 1=HIGH */
+    int jam_recovery;         /* 0=OFF, 1=ON */
+    uint8_t paper_source;     /* 1=Auto, 2=Manual, 4=Tray1 */
+    char paper_type[32];      /* OFF, NORMAL, THICK, THIN, BOND, CARD, LABEL, OHP, RECYCLED */
+    char page_size_name[64];  /* Optional PageSize override from options */
+} job_options_t;
 
-/* ============================================================
- * Samsung SEC Protocol Frame Format (Version 2)
- * ============================================================
- * Frame header: 12 bytes total
- *   [0..3]  Magic signature: 0x53 0x45 0x43 0x32  ("SEC2")
- *   [4]     Frame type: 0x01 (Data), 0x02 (Command), 0xFF (End)
- *   [5..6]  Reserved (zeros)
- *   [7..9]  Data length (big-endian, 24-bit)
- *   [10]    Status/Response code
- *   [11]    Frame sequence number (incrementing)
- *
- * Frame payload: variable length (up to ~256KB per frame)
- * Followed by 4-byte CRC32 checksum
- */
-typedef struct __attribute__((packed)) {
-    uint8_t  magic[4];       /* "SEC2" */
-    uint8_t  frame_type;     /* 0x01=Data, 0x02=Command, 0xFF=End */
-    uint8_t  reserved[2];
-    uint8_t  data_len[3];    /* 24-bit big-endian length */
-    uint8_t  status_code;    /* 0x00 = normal */
-    uint8_t  sequence;       /* Frame counter */
-} sec_frame_header_t;
-
-/* End-of-job frame: identical header but length=0, type=0xFF */
-typedef sec_frame_header_t sec_frame_eop_t;
-
-_Static_assert(sizeof(sec_frame_header_t) == 12,
-               "SEC frame header must be 12 bytes");
-
-/* ============================================================
- * SEC Command Packets (PJL-embedded)
- * ============================================================
- * Command packet structure:
- *   [0..3]  "SEC2" magic
- *   [4]     Type: 0x02 (Command)
- *   [5..7]  Length (24-bit BE)
- *   [8..9]  Command code
- *   [10..] Command payload
- */
-
-/* ============================================================
- * Halftone Configuration
- * ============================================================
- * The ML-1630 uses Error-Diffusion (Floyd-Steinberg) halftoning
- * at 600 DPI. The filter generates scanline data in bands.
- *
- * Band heights supported:
- *   64 scanlines  (default, low memory mode)
- *   128 scanlines (high throughput mode)
- */
-
-#define SEC_MAGIC       "SEC2"
-#define SEC_MAGIC_LEN   4
-#define SEC_FRAME_DATA  0x01
-#define SEC_FRAME_CMD   0x02
-#define SEC_FRAME_END   0xFF
-
-#define MAX_PAGE_WIDTH  2480    /* 11" at 600dpi */
-#define MAX_PAGE_HEIGHT 3508    /* 17" at 600dpi */
-#define MAX_BAND_HEIGHT 128     /* Maximum scanlines per band */
-#define MAX_FRAME_SIZE  (MAX_PAGE_WIDTH * MAX_BAND_HEIGHT / 8 + 256)
-#define CUPS_RAS2_SIG   0x72617332
-
-/* Default operating parameters */
-static const uint8_t DEFAULT_DENSITY = 3;      /* Middle of 1-5 range */
-static const uint16_t DEFAULT_RESOLUTION = 600;   /* Default 600 DPI */
-static int g_band_height = 64;                   /* Default band height */
-static int g_darkness = DEFAULT_DENSITY;         /* Default print density */
-static int g_toner_save = 0;                     /* Toner save mode: 0=off, 1=on */
-static int g_altitude_high = 0;                  /* High altitude mode: 0=low, 1=high */
-static int g_jam_recovery = 0;                   /* Jam recovery: 0=off, 1=on */
-static int g_debug = 0;                          /* Debug output flag */
-
-/* ============================================================
- * Error-Diffusion (Floyd-Steinberg) Halftone Buffer
- * ============================================================
- * We store one scanline's worth of grayscale values, then
- * perform error-diffusion halftoning row-by-row.
- */
-
-/* Halftone scanline: 1-bit per pixel (compressed into uint8_t array) */
 typedef struct {
-    uint16_t width;           /* Page width in pixels */
-    uint16_t height;          /* Page height in pixels */
-    uint16_t band_height;     /* Scanlines per band */
-    uint32_t bytes_per_line;  /* Width in bytes (padded to 32-bit) */
-    uint8_t *raster_data;     /* Raw grayscale raster: width x height bytes */
-    uint8_t *halftone_data;   /* Output: 1-bit halftone, packed: width*height/8 bytes */
-    uint8_t *error_buffer;    /* Floyd-Steinberg error accumulation: width x height */
-} halftone_buffer_t;
+    uint32_t count;
+    uint32_t offset;
+} offset_occur_t;
 
-/* ============================================================
- * USB Device Path (for debugging — actual USB write is separate)
- * ============================================================
- * On macOS 27, the filter writes to stdout. A companion
- * daemon (samsungusb) reads from stdout and writes to the
- * USB device at /dev/usb/#.
- *
- * For standalone testing, use: rastertosec DEBUG=<path> ...
- */
+static volatile sig_atomic_t g_canceled = 0;
 
-/* ============================================================
- * Function Prototypes
- */
-static int parse_args(int argc, char *argv[]);
-static int read_cups_header(FILE *fp, cups_raster_header_t *hdr);
-static int read_raster_data(FILE *fp, uint8_t *buffer, uint32_t size);
-static int init_halftone(halftone_buffer_t *ht, uint16_t width, uint16_t height, uint16_t band_height);
-static void free_halftone(halftone_buffer_t *ht);
-static int convert_halftone(halftone_buffer_t *ht);
-static int write_sec_header(sec_frame_header_t *frame, uint8_t type, uint8_t seq, uint32_t len);
-static int write_sec_frame(sec_frame_header_t *frame, const uint8_t *data, uint32_t len, uint8_t seq);
-static uint32_t compute_crc32(const uint8_t *data, uint32_t len);
-static int write_preamble(void);
-static int write_command_frame(uint8_t *cmd_data, uint16_t cmd_len);
-static void generate_dither_matrix(uint8_t *matrix, uint16_t width, int resolution);
-static int process_page(cups_raster_header_t *hdr, FILE *fp);
-
-/* ============================================================
- * Main Entry Point
- * ============================================================
- * Standard CUPS filter invocation:
- *   rastertosec job_id user title copies options...
- */
-int main(int argc, char *argv[])
+static void handle_sigterm(int sig)
 {
-    char *debug_path = NULL;
-    FILE *debug_fp = NULL;
-
-    /* Parse command-line arguments */
-    if (parse_args(argc, argv) < 0) {
-        fprintf(stderr, " rastertosec: usage: rastertosec <job> <user> <title> <copies> [options]\n");
-        fprintf(stderr, "   Environment: DEBUG=<path>, BAND_HEIGHT=<n>, DARKNESS=<1-5>\n");
-        return 1;
-    }
-
-    /* Check for debug mode */
-    debug_path = getenv("DEBUG");
-    if (debug_path && debug_path[0] != '\0') {
-        debug_fp = fopen(debug_path, "wb");
-        if (!debug_fp) {
-            fprintf(stderr, " rastertosec: cannot open debug file: %s\n", debug_path);
-            return 1;
-        }
-        if (g_debug) {
-            fprintf(stderr, " rastertosec: debug mode, output to %s\n", debug_path);
-        }
-    }
-
-    /* Read and process the CUPS raster header */
-    cups_raster_header_t hdr;
-    memset(&hdr, 0, sizeof(hdr));
-
-    if (read_cups_header(stdin, &hdr) < 0) {
-        fprintf(stderr, " rastertosec: failed to read CUPS raster header\n");
-        return 1;
-    }
-
-    if (g_debug) {
-        fprintf(stderr, " rastertosec: page size: %d x %d pixels\n",
-                hdr.x_size, hdr.y_size);
-        fprintf(stderr, " rastertosec: buffers: %d, depth: %d\n",
-                hdr.buffers, hdr.depth);
-        fprintf(stderr, " rastertosec: copies: %d\n", hdr.copies);
-    }
-
-    /* Process each page/copy */
-    int result = process_page(&hdr, stdin);
-
-    /* Write end-of-job frame */
-    sec_frame_eop_t eop_frame;
-    memset(&eop_frame, 0, sizeof(eop_frame));
-    write_sec_header(&eop_frame, SEC_FRAME_END, 0xFF, 0);
-
-    if (debug_fp) {
-        fclose(debug_fp);
-    }
-
-    return result == 0 ? 0 : 1;
+    (void)sig;
+    g_canceled = 1;
 }
 
-/* ============================================================
- * parse_args — Parse CUPS filter arguments and environment
- * ============================================================
- * Arguments from CUPS:
- *   argv[0]: program name
- *   argv[1]: job ID
- *   argv[2]: username
- *   argv[3]: job title
- *   argv[4]: number of copies
- *   argv[5+]: print options (e.g., "MediaType=Plain Resolution=600")
- *
- * Environment overrides:
- *   DEBUG=<path>:        Write SEC frames to file for debugging
- *   BAND_HEIGHT=<n>:     Scanlines per band (64 or 128)
- *   DARKNESS=<1-5>:      Print density (1=lightest, 5=darkest)
- *   TONER_SAVE=<0|1>:    Toner save mode
- *   HIGH_ALTITUDE=<0|1>: High altitude correction
- *   JAM_RECOVERY=<0|1>:  Paper jam recovery
- */
-static int parse_args(int argc, char *argv[])
+static bool write_all(int fd, const uint8_t *buf, size_t len)
 {
-    char *env_band = getenv("BAND_HEIGHT");
-    char *env_dark = getenv("DARKNESS");
-    char *env_toner = getenv("TONER_SAVE");
-    char *env_alt = getenv("HIGH_ALTITUDE");
-    char *env_jam = getenv("JAM_RECOVERY");
+    while (len > 0) {
+        ssize_t n = write(fd, buf, len);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            fprintf(stderr, "ERROR: rastertosec: write failed: %s\n", strerror(errno));
+            return false;
+        }
+        buf += (size_t)n;
+        len -= (size_t)n;
+    }
+    return true;
+}
 
-    if (argc < 5) {
-        return -1;
+static void sanitize_pjl_string(const char *src, char *dst, size_t dst_size)
+{
+    if (dst_size == 0) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
     }
 
-    /* Parse copies from argv[4] */
-    if (argv[4]) {
-        /* copies parsed by caller if needed */
-    }
-
-    /* Parse options string from argv[5] if present */
-    /* Format: "option1=value1 option2=value2" */
-
-    /* Apply environment overrides */
-    if (env_band) {
-        int bh = atoi(env_band);
-        if (bh == 64 || bh == 128) {
-            g_band_height = bh;
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0' && j + 1 < dst_size; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c < 0x20U || c == 0x7FU || c == '"' || c == '\\') {
+            dst[j++] = ' ';
         } else {
-            /* Clamp to valid range */
-            g_band_height = (bh > 0) ? bh : 64;
-            if (g_band_height > MAX_BAND_HEIGHT)
-                g_band_height = MAX_BAND_HEIGHT;
+            dst[j++] = (char)c;
+        }
+    }
+    dst[j] = '\0';
+}
+
+static void map_media_type_name(const char *val, char *out, size_t out_size)
+{
+    if (!val || val[0] == '\0') {
+        snprintf(out, out_size, "OFF");
+        return;
+    }
+
+    /* Handle PPD strings like "@PJL SET PAPERTYPE = NORMAL" */
+    const char *eq = strchr(val, '=');
+    if (eq) {
+        val = eq + 1;
+        while (*val && isspace((unsigned char)*val)) {
+            val++;
         }
     }
 
-    if (env_dark) {
-        int d = atoi(env_dark);
-        g_darkness = (d >= 1 && d <= 5) ? d : DEFAULT_DENSITY;
-    }
-
-    if (env_toner) {
-        g_toner_save = (atoi(env_toner) != 0) ? 1 : 0;
-    }
-
-    if (env_alt) {
-        g_altitude_high = (atoi(env_alt) != 0) ? 1 : 0;
-    }
-
-    if (env_jam) {
-        g_jam_recovery = (atoi(env_jam) != 0) ? 1 : 0;
-    }
-
-    return 0;
-}
-
-/* ============================================================
- * read_cups_header — Read CUPS raster format v2 header
- * ============================================================
- * Reads 20-byte header from stdin, validates magic signature.
- */
-static int read_cups_header(FILE *fp, cups_raster_header_t *hdr)
-{
-    size_t read_count;
-
-    read_count = fread(hdr, 1, sizeof(cups_raster_header_t), fp);
-    if (read_count < sizeof(cups_raster_header_t)) {
-        fprintf(stderr, " rastertosec: short read: expected %zu, got %zu\n",
-                sizeof(cups_raster_header_t), read_count);
-        return -1;
-    }
-
-    /* Validate magic signature */
-    if (hdr->signature != CUPS_RAS2_SIG) {
-        fprintf(stderr, " rastertosec: invalid CUPS raster signature: 0x%08X (expected 0x%08X)\n",
-                hdr->signature, CUPS_RAS2_SIG);
-        return -1;
-    }
-
-    /* Validate dimensions */
-    if (hdr->x_size == 0 || hdr->y_size == 0) {
-        fprintf(stderr, " rastertosec: invalid page dimensions: %dx%d\n",
-                hdr->x_size, hdr->y_size);
-        return -1;
-    }
-
-    return 0;
-}
-
-/* ============================================================
- * read_raster_data — Read raw raster pixel data
- * ============================================================
- * In CUPS raster v2, grayscale data is 1 byte per pixel.
- */
-static int read_raster_data(FILE *fp, uint8_t *buffer, uint32_t size)
-{
-    size_t read_count;
-
-    read_count = fread(buffer, 1, size, fp);
-    if ((uint32_t)read_count != size) {
-        fprintf(stderr, " rastertosec: short raster read: expected %u, got %zu\n",
-                size, read_count);
-        return -1;
-    }
-
-    return 0;
-}
-
-/* ============================================================
- * init_halftone — Allocate halftone processing buffers
- * ============================================================
- */
-static int init_halftone(halftone_buffer_t *ht, uint16_t width, uint16_t height, uint16_t band_height)
-{
-    uint32_t bytes_per_line;
-    uint32_t total_halftone_bytes;
-    uint32_t total_error_bytes;
-
-    /* Validate band height */
-    if (band_height == 0 || band_height > MAX_BAND_HEIGHT) {
-        band_height = MAX_BAND_HEIGHT;
-    }
-
-    /* Initialize fields */
-    ht->width = width;
-    ht->height = height;
-    ht->band_height = band_height;
-
-    /* Bytes per scanline (padded to 4-byte boundary) */
-    bytes_per_line = (width + 31) / 32; /* CUPS raster spacing */
-    if (bytes_per_line == 0) {
-        bytes_per_line = 1;
-    }
-    ht->bytes_per_line = bytes_per_line;
-
-    /* Allocate raster data (grayscale: 1 byte per pixel) */
-    ht->raster_data = malloc((size_t)width * (size_t)height);
-    if (!ht->raster_data) {
-        fprintf(stderr, " rastertosec: failed to allocate raster buffer (%ux%u)\n",
-                width, height);
-        return -1;
-    }
-
-    /* Allocate halftone output (1 bit per pixel) */
-    total_halftone_bytes = ((size_t)width * (size_t)height + 7) / 8;
-    ht->halftone_data = malloc(total_halftone_bytes);
-    if (!ht->halftone_data) {
-        free(ht->raster_data);
-        fprintf(stderr, " rastertosec: failed to allocate halftone buffer\n");
-        return -1;
-    }
-
-    /* Allocate error diffusion buffer (8-bit per pixel for precision) */
-    total_error_bytes = (size_t)width * (size_t)height;
-    ht->error_buffer = calloc(total_error_bytes, 1);
-    if (!ht->error_buffer) {
-        free(ht->raster_data);
-        free(ht->halftone_data);
-        fprintf(stderr, " rastertosec: failed to allocate error buffer\n");
-        return -1;
-    }
-
-    return 0;
-}
-
-static void free_halftone(halftone_buffer_t *ht)
-{
-    if (ht) {
-        free(ht->raster_data);
-        free(ht->halftone_data);
-        free(ht->error_buffer);
-        ht->raster_data = NULL;
-        ht->halftone_data = NULL;
-        ht->error_buffer = NULL;
+    if (strcasecmp(val, "Default") == 0 || strcasecmp(val, "OFF") == 0) {
+        snprintf(out, out_size, "OFF");
+    } else if (strcasecmp(val, "Plain") == 0 || strcasecmp(val, "NORMAL") == 0) {
+        snprintf(out, out_size, "NORMAL");
+    } else if (strcasecmp(val, "Thick") == 0) {
+        snprintf(out, out_size, "THICK");
+    } else if (strcasecmp(val, "Thin") == 0) {
+        snprintf(out, out_size, "THIN");
+    } else if (strcasecmp(val, "Bond") == 0) {
+        snprintf(out, out_size, "BOND");
+    } else if (strcasecmp(val, "Card") == 0 || strcasecmp(val, "CardStock") == 0) {
+        snprintf(out, out_size, "CARD");
+    } else if (strcasecmp(val, "Label") == 0 || strcasecmp(val, "Labels") == 0) {
+        snprintf(out, out_size, "LABEL");
+    } else if (strcasecmp(val, "Transparency") == 0 || strcasecmp(val, "OHP") == 0) {
+        snprintf(out, out_size, "OHP");
+    } else if (strcasecmp(val, "Recycled") == 0) {
+        snprintf(out, out_size, "RECYCLED");
+    } else if (strcasecmp(val, "Cotton") == 0) {
+        snprintf(out, out_size, "COTTON");
+    } else if (strcasecmp(val, "Envelope") == 0 || strcasecmp(val, "ENV") == 0) {
+        snprintf(out, out_size, "ENV");
+    } else {
+        snprintf(out, out_size, "OFF");
     }
 }
 
-/* ============================================================
- * convert_halftone — Floyd-Steinberg Error-Diffusion Halftoning
- * ============================================================
- * Converts 8-bit grayscale raster to 1-bit binary halftone.
- * Uses Floyd-Steinberg distributed error diffusion for high
- * quality output suitable for laser printing.
- *
- * Algorithm:
- *   For each pixel:
- *     1. Quantize: if > 127 → white (255), else → black (0)
- *     2. Compute error = grayscale - quantized
- *     3. Distribute error to neighbors:
- *        neighbors[x+1]   += error * 7 / 16
- *        neighbors[x-1,y+1] += error * 3 / 16
- *        neighbors[x,y+1]   += error * 5 / 16
- *        neighbors[x+1,y+1] += error * 1 / 16
- */
-static int convert_halftone(halftone_buffer_t *ht)
+static void parse_job_options(const char *opt_str, job_options_t *opts)
 {
-    uint16_t width = ht->width;
-    uint16_t height = ht->height;
-    uint8_t *gray = ht->raster_data;
-    uint8_t *halftone = ht->halftone_data;
-    float *error = (float *)ht->error_buffer; /* Cast to float for computation */
-    uint32_t bytes_per_line = ((size_t)width + 31) / 32;
-    uint32_t halftone_bytes = ((size_t)width * (size_t)height + 7) / 8;
+    memset(opts, 0, sizeof(*opts));
+    opts->density = 3;
+    opts->toner_save = -1;
+    opts->altitude_high = 0;
+    opts->jam_recovery = 0;
+    opts->paper_source = 1; /* Automatic selection */
+    snprintf(opts->paper_type, sizeof(opts->paper_type), "OFF");
 
-    /* Clear halftone output */
-    memset(halftone, 0, halftone_bytes);
+    cups_option_t *cups_opts = NULL;
+    int num_opts = cupsParseOptions(opt_str ? opt_str : "", 0, &cups_opts);
 
-    /* Process each scanline */
-    for (uint16_t y = 0; y < height; y++) {
-        int16_t *line_errors;
-        size_t line_offset = (size_t)y * bytes_per_line;
-
-        /* Allocate line-level error buffer */
-        line_errors = calloc(width + 4, sizeof(int16_t));
-        if (!line_errors) {
-            return -1;
-        }
-
-        /* Process each pixel in the scanline */
-        for (uint16_t x = 0; x < width; x++) {
-            uint8_t pixel = gray[line_offset + (size_t)x / 8];
-            uint8_t bit_pos = 7 - (x % 8);
-            int16_t current_error = (int16_t)(pixel >> 4);
-
-            /* Get accumulated error for this pixel */
-            int16_t error_val = line_errors[x];
-
-            /* Add error to pixel value */
-            int32_t adjusted = (int32_t)pixel + error_val;
-
-            /* Quantize: threshold at 127 (in 8-bit: 127, in pixel: 0x80) */
-            int16_t quantized;
-            int16_t actual_error;
-
-            if (adjusted > 127) {
-                /* White pixel */
-                quantized = 1;
-                actual_error = adjusted - 255;
-            } else {
-                /* Black pixel */
-                quantized = 0;
-                actual_error = adjusted;
-            }
-
-            /* Set the bit in halftone output */
-            if (quantized) {
-                halftone[(size_t)y * bytes_per_line + (size_t)x / 8] |= (1 << bit_pos);
-            }
-
-            /* Distribute error to neighbors (Floyd-Steinberg) */
-            int32_t diff = actual_error;
-
-            /* Right (7/16) */
-            if (x + 1 < width) {
-                line_errors[x + 1] += (int16_t)((diff * 7) >> 4);
-            }
-
-            /* Bottom-left (3/16) */
-            if (y + 1 < height && x > 0) {
-                int32_t base_off = (size_t)(y + 1) * bytes_per_line;
-                line_errors[x - 1] += (int16_t)((diff * 3) >> 4);
-            }
-
-            /* Bottom (5/16) */
-            if (y + 1 < height) {
-                line_errors[x] += (int16_t)((diff * 5) >> 4);
-            }
-
-            /* Bottom-right (1/16) */
-            if (y + 1 < height && x + 1 < width) {
-                line_errors[x + 1] += (int16_t)((diff * 1) >> 4);
+    const char *v = cupsGetOption("Darkness", num_opts, cups_opts);
+    if (!v) {
+        v = cupsGetOption("TonerDensity", num_opts, cups_opts);
+    }
+    if (v) {
+        if (strcasecmp(v, "Light") == 0) {
+            opts->density = 1;
+        } else if (strcasecmp(v, "Normal") == 0) {
+            opts->density = 3;
+        } else if (strcasecmp(v, "Dark") == 0) {
+            opts->density = 5;
+        } else {
+            int d = atoi(v);
+            if (d >= 1 && d <= 5) {
+                opts->density = d;
             }
         }
-
-        free(line_errors);
     }
 
-    return 0;
-}
-
-/* ============================================================
- * write_sec_header — Write SEC frame header
- * ============================================================
- */
-static int write_sec_header(sec_frame_header_t *frame, uint8_t type, uint8_t seq, uint32_t len)
-{
-    memcpy(frame->magic, SEC_MAGIC, SEC_MAGIC_LEN);
-    frame->frame_type = type;
-    frame->reserved[0] = 0;
-    frame->reserved[1] = 0;
-    frame->data_len[0] = (uint8_t)((len >> 16) & 0xFF);
-    frame->data_len[1] = (uint8_t)((len >> 8) & 0xFF);
-    frame->data_len[2] = (uint8_t)(len & 0xFF);
-    frame->status_code = 0x00;
-    frame->sequence = seq;
-
-    return 0;
-}
-
-/* ============================================================
- * write_sec_frame — Write complete SEC frame with CRC32
- * ============================================================
- */
-static int write_sec_frame(sec_frame_header_t *frame, const uint8_t *data, uint32_t len, uint8_t seq)
-{
-    size_t written;
-    uint32_t crc;
-
-    /* Write frame header */
-    written = fwrite(frame, 1, 12, stdout);
-    if (written != 12) {
-        fprintf(stderr, " rastertosec: short write: frame header\n");
-        return -1;
+    v = cupsGetOption("TonerSave", num_opts, cups_opts);
+    if (!v) {
+        v = cupsGetOption("EconoMode", num_opts, cups_opts);
     }
-
-    /* Write frame payload */
-    if (data && len > 0) {
-        written = fwrite(data, 1, len, stdout);
-        if ((uint32_t)written != len) {
-            fprintf(stderr, " rastertosec: short write: frame data (%zu of %u)\n",
-                    written, len);
-            return -1;
+    if (v) {
+        if (strcasecmp(v, "On") == 0 || strcasecmp(v, "True") == 0 || strcmp(v, "1") == 0) {
+            opts->toner_save = 1;
+        } else if (strcasecmp(v, "Off") == 0 || strcasecmp(v, "False") == 0) {
+            opts->toner_save = 0;
         }
     }
 
-    /* Write CRC32 checksum (4 bytes) */
-    crc = compute_crc32(data, len);
-    written = fwrite(&crc, 1, 4, stdout);
-    if (written != 4) {
-        fprintf(stderr, " rastertosec: short write: CRC32\n");
-        return -1;
+    v = cupsGetOption("AltitudeOption", num_opts, cups_opts);
+    if (!v) {
+        v = cupsGetOption("Altitude", num_opts, cups_opts);
+    }
+    if (v) {
+        if (strcasecmp(v, "On") == 0 || strcasecmp(v, "HIGH") == 0 || strcasecmp(v, "True") == 0) {
+            opts->altitude_high = 1;
+        }
     }
 
-    return 0;
+    v = cupsGetOption("Reprint", num_opts, cups_opts);
+    if (!v) {
+        v = cupsGetOption("JamRecovery", num_opts, cups_opts);
+    }
+    if (v) {
+        if (strcasecmp(v, "On") == 0 || strcasecmp(v, "True") == 0 || strcmp(v, "1") == 0) {
+            opts->jam_recovery = 1;
+        }
+    }
+
+    v = cupsGetOption("MediaType", num_opts, cups_opts);
+    if (v) {
+        map_media_type_name(v, opts->paper_type, sizeof(opts->paper_type));
+    }
+
+    v = cupsGetOption("InputSlot", num_opts, cups_opts);
+    if (v) {
+        if (strcasecmp(v, "Manual") == 0) {
+            opts->paper_source = 2;
+        } else if (strcasecmp(v, "Tray1") == 0 || strcasecmp(v, "Upper") == 0) {
+            opts->paper_source = 4;
+        } else {
+            opts->paper_source = 1;
+        }
+    }
+
+    v = cupsGetOption("PageSize", num_opts, cups_opts);
+    if (!v) {
+        v = cupsGetOption("media", num_opts, cups_opts);
+    }
+    if (v) {
+        snprintf(opts->page_size_name, sizeof(opts->page_size_name), "%s", v);
+    }
+
+    cupsFreeOptions(num_opts, cups_opts);
+
+    /* Optional environment overrides for standalone testing */
+    const char *env;
+    if ((env = getenv("DARKNESS")) != NULL) {
+        int d = atoi(env);
+        if (d >= 1 && d <= 5) {
+            opts->density = d;
+        }
+    }
+    if ((env = getenv("TONER_SAVE")) != NULL) {
+        opts->toner_save = atoi(env) != 0 ? 1 : 0;
+    }
+    if ((env = getenv("HIGH_ALTITUDE")) != NULL) {
+        opts->altitude_high = atoi(env) != 0 ? 1 : 0;
+    }
+    if ((env = getenv("JAM_RECOVERY")) != NULL) {
+        opts->jam_recovery = atoi(env) != 0 ? 1 : 0;
+    }
+}
+
+static uint8_t map_paper_size_code(const char *name, float width_pts, float height_pts)
+{
+    if (name && name[0] != '\0') {
+        if (strcasecmp(name, "Letter") == 0 || strcasecmp(name, "na_letter_8.5x11in") == 0) return 0;
+        if (strcasecmp(name, "Legal") == 0 || strcasecmp(name, "na_legal_8.5x14in") == 0) return 1;
+        if (strcasecmp(name, "A4") == 0 || strcasecmp(name, "iso_a4_210x297mm") == 0) return 2;
+        if (strcasecmp(name, "Executive") == 0) return 3;
+        if (strcasecmp(name, "Ledger") == 0) return 4;
+        if (strcasecmp(name, "A3") == 0) return 5;
+        if (strcasecmp(name, "Env10") == 0) return 6;
+        if (strcasecmp(name, "Monarch") == 0) return 7;
+        if (strcasecmp(name, "C5") == 0) return 8;
+        if (strcasecmp(name, "DL") == 0) return 9;
+        if (strcasecmp(name, "B4") == 0) return 10;
+        if (strcasecmp(name, "B5") == 0 || strcasecmp(name, "B5-JIS") == 0) return 11;
+        if (strcasecmp(name, "ISOB5") == 0 || strcasecmp(name, "B5-ISO") == 0 || strcasecmp(name, "EnvISOB5") == 0) return 12;
+        if (strcasecmp(name, "Postcard") == 0) return 14;
+        if (strcasecmp(name, "A5") == 0 || strcasecmp(name, "iso_a5_148x210mm") == 0) return 16;
+        if (strcasecmp(name, "A6") == 0 || strcasecmp(name, "iso_a6_105x148mm") == 0) return 17;
+        if (strcasecmp(name, "B6") == 0) return 18;
+        if (strcasecmp(name, "C6") == 0) return 23;
+        if (strcasecmp(name, "Folio") == 0) return 24;
+        if (strcasecmp(name, "Oficio") == 0) return 28;
+    }
+
+    /* Fallback match by dimensions in points (+/- 4 pt) */
+    static const struct {
+        float w;
+        float h;
+        uint8_t code;
+    } dims[] = {
+        { 612.0f,  792.0f,  0 }, /* Letter */
+        { 612.0f, 1008.0f,  1 }, /* Legal */
+        { 595.0f,  842.0f,  2 }, /* A4 */
+        { 522.0f,  756.0f,  3 }, /* Executive */
+        { 516.0f,  729.0f, 11 }, /* JIS B5 */
+        { 499.0f,  709.0f, 12 }, /* ISO B5 */
+        { 420.0f,  595.0f, 16 }, /* A5 */
+        { 297.0f,  420.0f, 17 }, /* A6 */
+        { 612.0f,  936.0f, 24 }, /* Folio */
+        { 612.0f,  972.0f, 28 }, /* Oficio */
+    };
+
+    for (size_t i = 0; i < sizeof(dims) / sizeof(dims[0]); i++) {
+        if (fabsf(width_pts - dims[i].w) <= 4.0f && fabsf(height_pts - dims[i].h) <= 4.0f) {
+            return dims[i].code;
+        }
+    }
+
+    return 21; /* Custom */
+}
+
+static bool send_pjl_header(const char *user, const char *title,
+                            const job_options_t *opts,
+                            const cups_page_header2_t *first_hdr)
+{
+    char safe_user[64];
+    char safe_title[128];
+    char paper_type[32];
+    char buf[1024];
+
+    sanitize_pjl_string(user, safe_user, sizeof(safe_user));
+    sanitize_pjl_string(title, safe_title, sizeof(safe_title));
+
+    snprintf(paper_type, sizeof(paper_type), "%s", opts->paper_type);
+    if (strcmp(paper_type, "OFF") == 0 && first_hdr && first_hdr->MediaType[0] != '\0') {
+        map_media_type_name(first_hdr->MediaType, paper_type, sizeof(paper_type));
+    }
+
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+
+    int pos = 0;
+    pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos,
+                    "\x1b%%-12345X@PJL DEFAULT SERVICEDATE=%04d%02d%02d\n"
+                    "@PJL SET USERNAME=\"%s\"\n"
+                    "@PJL SET JOBNAME=\"%s\"\n",
+                    tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+                    safe_user, safe_title);
+
+    if (opts->toner_save == 1) {
+        pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "@PJL SET ECONOMODE=ON\n");
+    } else if (opts->toner_save == 0) {
+        pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "@PJL SET ECONOMODE=OFF\n");
+    }
+
+    pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos,
+                    "@PJL SET JAMRECOVERY=%s\n"
+                    "@PJL SET DUPLEX=OFF\n"
+                    "@PJL SET PAPERTYPE=%s\n"
+                    "@PJL SET ALTITUDE=%s\n"
+                    "@PJL SET DENSITY=%d\n"
+                    "@PJL SET RET=NORMAL\n"
+                    "@PJL ENTER LANGUAGE = QPDL\n",
+                    opts->jam_recovery ? "ON" : "OFF",
+                    paper_type,
+                    opts->altitude_high ? "HIGH" : "LOW",
+                    opts->density);
+
+    if (pos <= 0 || (size_t)pos >= sizeof(buf)) {
+        fprintf(stderr, "ERROR: rastertosec: PJL header buffer overflow\n");
+        return false;
+    }
+
+    return write_all(STDOUT_FILENO, (const uint8_t *)buf, (size_t)pos);
+}
+
+static bool send_pjl_footer(void)
+{
+    static const uint8_t footer[] = {
+        QPDL_SIG_END_DOC,
+        0x1B, '%', '-', '1', '2', '3', '4', '5', 'X'
+    };
+    return write_all(STDOUT_FILENO, footer, sizeof(footer));
 }
 
 /* ============================================================
- * compute_crc32 — CRC-32 checksum (IEEE 802.3)
- * ============================================================
- * Table-driven implementation for speed.
- */
-static uint32_t compute_crc32(const uint8_t *data, uint32_t len)
+ * Algorithm 0x11 Compression (Samsung QPDL/SPL-2)
+ * ============================================================ */
+
+static int compare_occurs_desc(const void *a, const void *b)
 {
-    static uint32_t crc_table[256];
-    static int table_generated = 0;
+    const offset_occur_t *oa = (const offset_occur_t *)a;
+    const offset_occur_t *ob = (const offset_occur_t *)b;
+    if (ob->count > oa->count) return 1;
+    if (ob->count < oa->count) return -1;
+    if (oa->offset < ob->offset) return -1;
+    if (oa->offset > ob->offset) return 1;
+    return 0;
+}
 
-    if (!table_generated) {
-        uint32_t c;
-        int n, k;
+static void algo11_build_offset_table(const uint8_t *data, size_t size,
+                                      uint16_t ptr_table[ALGO11_TABLE_SIZE])
+{
+    offset_occur_t occurs[ALGO11_SAMPLE_RATE];
+    for (uint32_t i = 0; i < ALGO11_SAMPLE_RATE; i++) {
+        occurs[i].count = 0;
+        occurs[i].offset = i + 1U;
+    }
 
-        for (n = 0; n < 256; n++) {
-            c = (uint32_t)n;
-            for (k = 0; k < 8; k++) {
-                if (c & 1) {
-                    c = 0xEDB88320UL ^ (c >> 1);
-                } else {
-                    c = c >> 1;
+    for (size_t i = ALGO11_SAMPLE_RATE; i < size; i += ALGO11_SAMPLE_RATE) {
+        uint8_t b = data[i];
+        for (uint32_t j = 1; j < ALGO11_SAMPLE_RATE; j++) {
+            if (data[i - j] == b) {
+                occurs[j - 1U].count++;
+            }
+        }
+    }
+
+    qsort(occurs, ALGO11_SAMPLE_RATE, sizeof(occurs[0]), compare_occurs_desc);
+
+    bool has_one = false;
+    for (uint32_t i = 0; i < ALGO11_TABLE_SIZE; i++) {
+        ptr_table[i] = (uint16_t)occurs[i].offset;
+        if (ptr_table[i] == 1U) {
+            has_one = true;
+        }
+    }
+    if (!has_one) {
+        ptr_table[ALGO11_TABLE_SIZE - 1U] = 1U;
+    }
+}
+
+static bool algo11_compress(const uint8_t *data, size_t size,
+                            uint8_t **out_buf, size_t *out_size)
+{
+    uint16_t ptr_table[ALGO11_TABLE_SIZE];
+    algo11_build_offset_table(data, size, ptr_table);
+
+    /* Worst-case output: 4 + 128 + size + ceil(size / 128) + margin */
+    size_t cap = 4U + (ALGO11_TABLE_SIZE * 2U) + size + (size / ALGO11_MAX_LITERAL) + 64U;
+    uint8_t *out = malloc(cap);
+    if (!out) {
+        fprintf(stderr, "ERROR: rastertosec: out of memory allocating compression buffer\n");
+        return false;
+    }
+
+    uint32_t uncomp_size = 0;
+    size_t w = 4U;
+
+    /* Emit 64 little-endian 16-bit offsets */
+    for (uint32_t i = 0; i < ALGO11_TABLE_SIZE; i++) {
+        uint16_t off = ptr_table[i];
+        out[w++] = (uint8_t)(off & 0xFFU);
+        out[w++] = (uint8_t)((off >> 8) & 0xFFU);
+        if (off > uncomp_size) {
+            uncomp_size = off;
+        }
+    }
+
+    if (uncomp_size > ALGO11_MAX_LITERAL) {
+        uncomp_size = ALGO11_MAX_LITERAL;
+    }
+    if (uncomp_size > size) {
+        uncomp_size = (uint32_t)size;
+    }
+
+    /* Emit little-endian 32-bit uncompressed prefix length */
+    out[0] = (uint8_t)(uncomp_size & 0xFFU);
+    out[1] = (uint8_t)((uncomp_size >> 8) & 0xFFU);
+    out[2] = (uint8_t)((uncomp_size >> 16) & 0xFFU);
+    out[3] = (uint8_t)((uncomp_size >> 24) & 0xFFU);
+
+    memcpy(out + w, data, uncomp_size);
+    w += uncomp_size;
+
+    size_t r = uncomp_size;
+    size_t raw_count = 0;
+    size_t raw_hdr_pos = 0;
+
+    while (r < size) {
+        size_t max_match = size - r;
+        if (max_match > ALGO11_MAX_MATCH) {
+            max_match = ALGO11_MAX_MATCH;
+        }
+
+        if (max_match >= ALGO11_MIN_MATCH) {
+            size_t best_len = 0;
+            uint32_t best_idx = 0;
+
+            for (uint32_t i = 0; i < ALGO11_TABLE_SIZE; i++) {
+                uint32_t off = ptr_table[i];
+                if (off == 0 || off > r) {
+                    continue;
+                }
+                const uint8_t *src = data + r;
+                const uint8_t *ref = data + r - off;
+                size_t len = 0;
+                while (len < max_match && src[len] == ref[len]) {
+                    len++;
+                }
+                if (len > best_len) {
+                    best_len = len;
+                    best_idx = i;
+                    if (best_len == max_match) {
+                        break;
+                    }
                 }
             }
-            crc_table[n] = c;
-        }
-        table_generated = 1;
-    }
 
-    uint32_t crc = 0xFFFFFFFFUL;
-
-    for (uint32_t i = 0; i < len; i++) {
-        crc = crc_table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
-    }
-
-    return crc ^ 0xFFFFFFFFUL;
-}
-
-/* ============================================================
- * write_preamble — Write printer initialization preamble
- * ============================================================
- * Sends SEC command frames to initialize the printer:
- *   - Set resolution
- *   - Set paper size (from job)
- *   - Set darkness/density
- *   - Set toner save mode (if enabled)
- *   - Set altitude mode (if enabled)
- *   - Set jam recovery (if enabled)
- *   - Clear any pending print buffers
- */
-static int write_preamble(void)
-{
-    /* Placeholder: In the full implementation, this sends
-     * a sequence of SEC command frames to initialize the
-     * printer with the current job settings.
-     *
-     * Commands sent:
-     *   1. PRINTER_RESET
-     *   2. SET_RESOLUTION (from job params)
-     *   3. SET_PAPER_SIZE (from PPD PageRegion)
-     *   4. SET_DENSITY (from PPD Darkness)
-     *   5. SET_TONER_SAVE (from PPD TonerSave)
-     *   6. SET_ALTITUDE (from PPD AltitudeOption)
-     *   7. SET_JAM_RECOVERY (from PPD Reprint)
-     *   8. CLEAR_PRINT_BUFFER
-     */
-
-    sec_frame_header_t frame;
-    uint8_t cmd_payload[64];
-
-    memset(&frame, 0, sizeof(frame));
-    memset(cmd_payload, 0, sizeof(cmd_payload));
-
-    /* Command: SET_RESOLUTION */
-    write_sec_header(&frame, SEC_FRAME_CMD, 0x01, 4);
-    cmd_payload[0] = 0x01; /* Command code: SET_RESOLUTION */
-    write_sec_frame(&frame, cmd_payload, 4, 0x01);
-
-    /* Command: SET_DENSITY */
-    write_sec_header(&frame, SEC_FRAME_CMD, 0x02, 5);
-    cmd_payload[0] = 0x02; /* Command code: SET_DENSITY */
-    cmd_payload[1] = (uint8_t)g_darkness;
-    write_sec_frame(&frame, cmd_payload, 5, 0x02);
-
-    /* Command: SET_TONER_SAVE */
-    write_sec_header(&frame, SEC_FRAME_CMD, 0x03, 5);
-    cmd_payload[0] = 0x03; /* Command code: SET_TONER_SAVE */
-    cmd_payload[1] = (uint8_t)g_toner_save;
-    write_sec_frame(&frame, cmd_payload, 5, 0x03);
-
-    /* Command: SET_ALTITUDE */
-    write_sec_header(&frame, SEC_FRAME_CMD, 0x04, 5);
-    cmd_payload[0] = 0x04; /* Command code: SET_ALTITUDE */
-    cmd_payload[1] = (uint8_t)g_altitude_high;
-    write_sec_frame(&frame, cmd_payload, 5, 0x04);
-
-    /* Command: SET_JAM_RECOVERY */
-    write_sec_header(&frame, SEC_FRAME_CMD, 0x05, 5);
-    cmd_payload[0] = 0x05; /* Command code: SET_JAM_RECOVERY */
-    cmd_payload[1] = (uint8_t)g_jam_recovery;
-    write_sec_frame(&frame, cmd_payload, 5, 0x05);
-
-    /* Command: CLEAR_BUFFER */
-    write_sec_header(&frame, SEC_FRAME_CMD, 0x06, 4);
-    cmd_payload[0] = 0x06; /* Command code: CLEAR_BUFFER */
-    write_sec_frame(&frame, cmd_payload, 4, 0x06);
-
-    return 0;
-}
-
-/* ============================================================
- * process_page — Read raster data, halftone, write SEC frames
- * ============================================================
- */
-static int process_page(cups_raster_header_t *hdr, FILE *fp)
-{
-    halftone_buffer_t ht;
-    memset(&ht, 0, sizeof(ht));
-
-    /* Initialize halftone buffers */
-    if (init_halftone(&ht, hdr->x_size, hdr->y_size, g_band_height) < 0) {
-        return -1;
-    }
-
-    /* Read the raster data */
-    uint32_t bytes_per_line = ht.bytes_per_line;
-    uint32_t page_bytes = (uint32_t)ht.band_height * bytes_per_line;
-
-    /* Read all raster data into buffer */
-    if (read_raster_data(fp, ht.raster_data,
-                         (size_t)ht.width * (size_t)ht.height) < 0) {
-        free_halftone(&ht);
-        return -1;
-    }
-
-    /* Convert to halftone */
-    if (convert_halftone(&ht) < 0) {
-        free_halftone(&ht);
-        return -1;
-    }
-
-    if (g_debug) {
-        fprintf(stderr, " rastertosec: halftone conversion complete: "
-                "%ux%u → %zu bytes\n",
-                ht.width, ht.height,
-                ((size_t)ht.width * (size_t)ht.height + 7) / 8);
-    }
-
-    /* Write SEC frames for each band */
-    uint8_t band_offset = 0;
-    uint8_t frame_seq = 0;
-    sec_frame_header_t frame;
-
-    /* Write printer preamble first */
-    write_preamble();
-
-    while (band_offset < ht.height) {
-        uint16_t band_height = ht.band_height;
-        if (band_offset + band_height > ht.height) {
-            band_height = (uint16_t)(ht.height - band_offset);
-        }
-
-        /* Calculate halftone bytes for this band */
-        uint32_t band_halftone_bytes = ((size_t)ht.width * (size_t)band_height + 7) / 8;
-
-        /* Create SEC data frame for this band */
-        write_sec_header(&frame, SEC_FRAME_DATA, frame_seq, band_halftone_bytes);
-
-        /* Write the band's halftone data */
-        size_t data_offset = (size_t)band_offset * ht.bytes_per_line;
-        write_sec_frame(&frame, ht.halftone_data + data_offset,
-                        band_halftone_bytes, frame_seq);
-
-        if (g_debug) {
-            fprintf(stderr, " rastertosec: band %u: %u scanlines, %u bytes\n",
-                    frame_seq, band_height, band_halftone_bytes);
-        }
-
-        frame_seq++;
-        band_offset += band_height;
-    }
-
-    free_halftone(&ht);
-    return 0;
-}
-
-/* ============================================================
- * write_command_frame — Write a single SEC command frame
- * ============================================================
- */
-static int write_command_frame(uint8_t *cmd_data, uint16_t cmd_len)
-{
-    sec_frame_header_t frame;
-    memset(&frame, 0, sizeof(frame));
-
-    write_sec_header(&frame, SEC_FRAME_CMD, 0, cmd_len);
-    write_sec_frame(&frame, cmd_data, cmd_len, 0);
-
-    return 0;
-}
-
-/* ============================================================
- * generate_dither_matrix — Generate ordered dither matrix
- * ============================================================
- * For resolution-specific dithering.
- * At 600 DPI: 4x4 matrix (standard)
- * At 1200 DPI: 8x8 matrix (high quality)
- */
-static void generate_dither_matrix(uint8_t *matrix, uint16_t width, int resolution)
-{
-    /* 4x4 Bayer dither matrix for 600 DPI */
-    static const uint8_t bayer_4x4[16] = {
-        0x00, 0x80, 0x20, 0xA0,
-        0xC0, 0x40, 0xE0, 0x60,
-        0x30, 0xB0, 0x10, 0x90,
-        0xF0, 0x70, 0xF0, 0x70
-    };
-
-    /* 8x8 Bayer dither matrix for 1200 DPI */
-    static const uint8_t bayer_8x8[64] = {
-        0x00, 0x80, 0x20, 0xA0, 0x08, 0x88, 0x28, 0xA8,
-        0xC0, 0x40, 0xE0, 0x60, 0xC8, 0x48, 0xE8, 0x68,
-        0x30, 0xB0, 0x10, 0x90, 0x38, 0xB8, 0x18, 0x98,
-        0xF0, 0x70, 0xB0, 0x30, 0xF8, 0x78, 0x38, 0xB8,
-        0x0C, 0x8C, 0x2C, 0xAC, 0x04, 0x84, 0x24, 0xA4,
-        0xCC, 0x4C, 0xEC, 0x6C, 0xC4, 0x44, 0xE4, 0x64,
-        0x3C, 0xBC, 0x1C, 0x9C, 0x34, 0xB4, 0x14, 0x94,
-        0xFC, 0x7C, 0xFC, 0x7C, 0xF4, 0x74, 0xF4, 0x74
-    };
-
-    uint8_t *source;
-    size_t matrix_size;
-
-    if (resolution >= 1200) {
-        source = (uint8_t *)bayer_8x8;
-        matrix_size = 64;
-    } else {
-        source = (uint8_t *)bayer_4x4;
-        matrix_size = 16;
-    }
-
-    /* Tile the dither matrix across the page width */
-    for (int y = 0; y < 8; y++) {
-        for (int x = 0; x < 8; x++) {
-            int idx = y * 8 + x;
-            if (idx < 64) {
-                matrix[idx] = source[idx];
+            if (best_len >= ALGO11_MIN_MATCH) {
+                if (raw_count > 0) {
+                    out[raw_hdr_pos] = (uint8_t)(raw_count - 1U);
+                    raw_count = 0;
+                }
+                uint32_t enc = (uint32_t)(best_len - 3U);
+                out[w++] = (uint8_t)(ALGO11_COMPRESS_FLAG | (enc & 0x7FU));
+                out[w++] = (uint8_t)(((enc >> 1) & 0xC0U) | (best_idx & 0x3FU));
+                r += best_len;
+                continue;
             }
         }
+
+        /* Emit literal byte */
+        if (raw_count == 0) {
+            raw_hdr_pos = w++;
+        }
+        out[w++] = data[r++];
+        raw_count++;
+        if (raw_count == ALGO11_MAX_LITERAL) {
+            out[raw_hdr_pos] = 0x7FU;
+            raw_count = 0;
+        }
     }
+
+    if (raw_count > 0) {
+        out[raw_hdr_pos] = (uint8_t)(raw_count - 1U);
+    }
+
+    *out_buf = out;
+    *out_size = w;
+    return true;
+}
+
+static bool is_empty_band(const uint8_t *band, size_t size)
+{
+    for (size_t i = 0; i < size; i++) {
+        if (band[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* ============================================================
+ * Page Raster Reading & Floyd-Steinberg Halftoning
+ * ============================================================ */
+
+static uint8_t *read_page_as_1bit_k(cups_raster_t *ras,
+                                    const cups_page_header2_t *hdr,
+                                    uint32_t *out_line_bytes)
+{
+    uint32_t width = hdr->cupsWidth;
+    uint32_t height = hdr->cupsHeight;
+    uint32_t bpp = hdr->cupsBitsPerPixel;
+    uint32_t in_stride = hdr->cupsBytesPerLine;
+    bool invert_w = (hdr->cupsColorSpace == CUPS_CSPACE_W ||
+                     hdr->cupsColorSpace == CUPS_CSPACE_SW ||
+                     hdr->cupsColorSpace == CUPS_CSPACE_RGB ||
+                     hdr->cupsColorSpace == CUPS_CSPACE_SRGB);
+
+    if (width == 0 || height == 0 || in_stride == 0) {
+        fprintf(stderr, "ERROR: rastertosec: invalid page geometry %ux%u (stride=%u)\n",
+                width, height, in_stride);
+        return NULL;
+    }
+
+    if (bpp != 1 && bpp != 8 && bpp != 24) {
+        fprintf(stderr, "ERROR: rastertosec: unsupported cupsBitsPerPixel=%u\n", bpp);
+        return NULL;
+    }
+
+    uint32_t line_bytes = (width + 7U) / 8U;
+    size_t plane_bytes = (size_t)line_bytes * (size_t)height;
+    uint8_t *plane = calloc(1, plane_bytes);
+    uint8_t *scanline = malloc(in_stride);
+    int16_t *cur_err = NULL;
+    int16_t *next_err = NULL;
+
+    if (!plane || !scanline) {
+        fprintf(stderr, "ERROR: rastertosec: failed to allocate page buffers (%zu bytes)\n",
+                plane_bytes);
+        free(plane);
+        free(scanline);
+        return NULL;
+    }
+
+    if (bpp != 1) {
+        cur_err = calloc((size_t)width + 2U, sizeof(int16_t));
+        next_err = calloc((size_t)width + 2U, sizeof(int16_t));
+        if (!cur_err || !next_err) {
+            fprintf(stderr, "ERROR: rastertosec: failed to allocate halftone error buffers\n");
+            free(plane);
+            free(scanline);
+            free(cur_err);
+            free(next_err);
+            return NULL;
+        }
+    }
+
+    uint8_t tail_mask = (width & 7U) ? (uint8_t)(0xFFU << (8U - (width & 7U))) : 0xFFU;
+
+    for (uint32_t y = 0; y < height; y++) {
+        if (g_canceled) {
+            break;
+        }
+        unsigned nread = cupsRasterReadPixels(ras, scanline, in_stride);
+        if (nread != in_stride) {
+            fprintf(stderr, "ERROR: rastertosec: short raster read at row %u (%u of %u)\n",
+                    y, nread, in_stride);
+            free(plane);
+            free(scanline);
+            free(cur_err);
+            free(next_err);
+            return NULL;
+        }
+
+        uint8_t *dst_row = plane + (size_t)y * line_bytes;
+
+        if (bpp == 1) {
+            uint32_t copy_bytes = in_stride < line_bytes ? in_stride : line_bytes;
+            if (invert_w) {
+                for (uint32_t i = 0; i < copy_bytes; i++) {
+                    dst_row[i] = (uint8_t)~scanline[i];
+                }
+            } else {
+                memcpy(dst_row, scanline, copy_bytes);
+            }
+            dst_row[line_bytes - 1U] &= tail_mask;
+        } else {
+            memset(next_err, 0, ((size_t)width + 2U) * sizeof(int16_t));
+            for (uint32_t x = 0; x < width; x++) {
+                int32_t darkness;
+                if (bpp == 8) {
+                    uint8_t sample = scanline[x];
+                    darkness = invert_w ? (255 - (int32_t)sample) : (int32_t)sample;
+                } else {
+                    const uint8_t *rgb = scanline + (size_t)x * 3U;
+                    int32_t luma = (77 * rgb[0] + 150 * rgb[1] + 29 * rgb[2]) >> 8;
+                    darkness = 255 - luma;
+                }
+
+                int32_t adjusted = darkness + cur_err[x + 1U];
+                int32_t err;
+                if (adjusted >= 128) {
+                    dst_row[x >> 3] |= (uint8_t)(0x80U >> (x & 7U));
+                    err = adjusted - 255;
+                } else {
+                    err = adjusted;
+                }
+
+                /* Standard Floyd-Steinberg weights: 7/16, 3/16, 5/16, 1/16 */
+                cur_err[x + 2U]  = (int16_t)(cur_err[x + 2U]  + ((err * 7) / 16));
+                next_err[x]      = (int16_t)(next_err[x]      + ((err * 3) / 16));
+                next_err[x + 1U] = (int16_t)(next_err[x + 1U] + ((err * 5) / 16));
+                next_err[x + 2U] = (int16_t)(next_err[x + 2U] + ((err * 1) / 16));
+            }
+            int16_t *tmp = cur_err;
+            cur_err = next_err;
+            next_err = tmp;
+        }
+    }
+
+    free(scanline);
+    free(cur_err);
+    free(next_err);
+
+    if (g_canceled) {
+        free(plane);
+        return NULL;
+    }
+
+    *out_line_bytes = line_bytes;
+    return plane;
+}
+
+/* ============================================================
+ * QPDL v2 Page Serialization
+ * ============================================================ */
+
+static bool emit_qpdl_page(const cups_page_header2_t *hdr,
+                           const job_options_t *opts,
+                           const uint8_t *plane,
+                           uint32_t line_bytes,
+                           uint16_t copies,
+                           uint32_t page_num)
+{
+    uint32_t x_res = hdr->HWResolution[0] ? hdr->HWResolution[0] : 600U;
+    uint32_t y_res = hdr->HWResolution[1] ? hdr->HWResolution[1] : 600U;
+    uint32_t height = hdr->cupsHeight;
+
+    float width_pts = hdr->cupsPageSize[0] > 0.0f ? hdr->cupsPageSize[0] : (float)hdr->PageSize[0];
+    float height_pts = hdr->cupsPageSize[1] > 0.0f ? hdr->cupsPageSize[1] : (float)hdr->PageSize[1];
+    if (width_pts <= 0.0f) {
+        width_pts = (float)hdr->cupsWidth * 72.0f / (float)x_res;
+    }
+    if (height_pts <= 0.0f) {
+        height_pts = (float)height * 72.0f / (float)y_res;
+    }
+
+    const char *size_name = hdr->cupsPageSizeName[0] != '\0'
+                                ? hdr->cupsPageSizeName
+                                : opts->page_size_name;
+    uint8_t paper_type = map_paper_size_code(size_name, width_pts, height_pts);
+
+    /* QPDL v2 page header dimensions are always expressed on a 300-DPI grid */
+    uint16_t w300 = (uint16_t)ceil(300.0 * (double)width_pts / 72.0);
+    uint16_t h300 = (uint16_t)ceil(300.0 * (double)height_pts / 72.0);
+
+    uint8_t paper_source = opts->paper_source;
+    if (hdr->MediaPosition > 0 && hdr->MediaPosition <= 7) {
+        paper_source = (uint8_t)hdr->MediaPosition;
+    }
+
+    uint8_t page_hdr[17];
+    page_hdr[0x00] = QPDL_SIG_BEGIN_PAGE;
+    page_hdr[0x01] = (uint8_t)(y_res / 100U);
+    page_hdr[0x02] = (uint8_t)((copies >> 8) & 0xFFU);
+    page_hdr[0x03] = (uint8_t)(copies & 0xFFU);
+    page_hdr[0x04] = paper_type;
+    page_hdr[0x05] = (uint8_t)((w300 >> 8) & 0xFFU);
+    page_hdr[0x06] = (uint8_t)(w300 & 0xFFU);
+    page_hdr[0x07] = (uint8_t)((h300 >> 8) & 0xFFU);
+    page_hdr[0x08] = (uint8_t)(h300 & 0xFFU);
+    page_hdr[0x09] = paper_source;
+    page_hdr[0x0A] = 0x00U; /* DocHeaderValues[0] */
+    page_hdr[0x0B] = 0x01U; /* Simplex (QPDL v2) */
+    page_hdr[0x0C] = 0x00U; /* Tumble = 0 */
+    page_hdr[0x0D] = 0x00U; /* DocHeaderValues[1] */
+    page_hdr[0x0E] = QPDL_VERSION;
+    page_hdr[0x0F] = 0x01U; /* DocHeaderValues[2] = 1 color plane */
+    page_hdr[0x10] = (uint8_t)(x_res / 100U);
+
+    if (!write_all(STDOUT_FILENO, page_hdr, sizeof(page_hdr))) {
+        return false;
+    }
+
+    /* ML-1630 requires FixedBandWidth: 4960 px (620 B) at 600 DPI, 9920 px (1240 B) at 1200 DPI */
+    uint32_t band_height = (x_res == 300U && y_res == 300U)
+                               ? ML1630_BAND_HEIGHT_300
+                               : ML1630_BAND_HEIGHT_600;
+    uint32_t band_width_bytes = (x_res * ML1630_FIXED_WIDTH_600) / 600U / 8U;
+    if (band_width_bytes == 0) {
+        band_width_bytes = ((hdr->cupsWidth + 31U) / 32U) * 4U;
+    }
+    uint16_t band_width_px = (uint16_t)(band_width_bytes * 8U);
+    size_t band_size = (size_t)band_width_bytes * (size_t)band_height;
+
+    uint8_t *band = malloc(band_size);
+    if (!band) {
+        fprintf(stderr, "ERROR: rastertosec: failed to allocate band buffer (%zu bytes)\n",
+                band_size);
+        return false;
+    }
+
+    /* Center-crop horizontally only if input exceeds fixed band width */
+    uint32_t src_x_offset = 0;
+    uint32_t copy_cols = line_bytes;
+    if (line_bytes > band_width_bytes) {
+        src_x_offset = (line_bytes - band_width_bytes) / 2U;
+        copy_cols = band_width_bytes;
+    }
+
+    uint32_t bands_sent = 0;
+    for (uint32_t y0 = 0, band_nr = 0; y0 < height; y0 += band_height, band_nr++) {
+        if (g_canceled) {
+            free(band);
+            return false;
+        }
+
+        uint32_t local_h = height - y0;
+        if (local_h > band_height) {
+            local_h = band_height;
+        }
+
+        memset(band, 0, band_size);
+
+        /* Column-major transpose required by Algorithm 0x11 */
+        for (uint32_t y = 0; y < local_h; y++) {
+            const uint8_t *src_row = plane + (size_t)(y0 + y) * line_bytes + src_x_offset;
+            for (uint32_t x = 0; x < copy_cols; x++) {
+                band[(size_t)x * band_height + y] = src_row[x];
+            }
+        }
+
+        /* Skip completely blank bands */
+        if (is_empty_band(band, band_size)) {
+            continue;
+        }
+
+        /* Algorithm 0x11 operates on inverted polarity (0xFF = white, 0x00 = black) */
+        for (size_t i = 0; i < band_size; i++) {
+            band[i] = (uint8_t)~band[i];
+        }
+
+        uint8_t *comp = NULL;
+        size_t comp_size = 0;
+        if (!algo11_compress(band, band_size, &comp, &comp_size)) {
+            free(band);
+            return false;
+        }
+
+        /* Little-endian endianness sub-header (0x09ABCDEF) */
+        uint8_t sub_hdr[4] = {
+            (uint8_t)(QPDL_SUBHDR_MAGIC & 0xFFU),
+            (uint8_t)((QPDL_SUBHDR_MAGIC >> 8) & 0xFFU),
+            (uint8_t)((QPDL_SUBHDR_MAGIC >> 16) & 0xFFU),
+            (uint8_t)((QPDL_SUBHDR_MAGIC >> 24) & 0xFFU)
+        };
+
+        /* 32-bit unsigned byte-sum checksum over sub-header + compressed payload */
+        uint32_t checksum = (uint32_t)sub_hdr[0] + sub_hdr[1] + sub_hdr[2] + sub_hdr[3];
+        for (size_t i = 0; i < comp_size; i++) {
+            checksum += comp[i];
+        }
+
+        uint32_t data_size = (uint32_t)(4U + comp_size + 4U);
+        uint8_t band_hdr[11] = {
+            QPDL_SIG_BAND,
+            (uint8_t)(band_nr & 0xFFU),
+            (uint8_t)((band_width_px >> 8) & 0xFFU),
+            (uint8_t)(band_width_px & 0xFFU),
+            (uint8_t)((band_height >> 8) & 0xFFU),
+            (uint8_t)(band_height & 0xFFU),
+            QPDL_ALGO_0X11,
+            (uint8_t)((data_size >> 24) & 0xFFU),
+            (uint8_t)((data_size >> 16) & 0xFFU),
+            (uint8_t)((data_size >> 8) & 0xFFU),
+            (uint8_t)(data_size & 0xFFU)
+        };
+
+        uint8_t csum_be[4] = {
+            (uint8_t)((checksum >> 24) & 0xFFU),
+            (uint8_t)((checksum >> 16) & 0xFFU),
+            (uint8_t)((checksum >> 8) & 0xFFU),
+            (uint8_t)(checksum & 0xFFU)
+        };
+
+        bool ok = write_all(STDOUT_FILENO, band_hdr, sizeof(band_hdr)) &&
+                  write_all(STDOUT_FILENO, sub_hdr, sizeof(sub_hdr)) &&
+                  write_all(STDOUT_FILENO, comp, comp_size) &&
+                  write_all(STDOUT_FILENO, csum_be, sizeof(csum_be));
+        free(comp);
+
+        if (!ok) {
+            free(band);
+            return false;
+        }
+        bands_sent++;
+    }
+
+    free(band);
+
+    /* QPDL v2 End-Page footer (3 bytes) */
+    uint8_t page_ftr[3] = {
+        QPDL_SIG_END_PAGE,
+        (uint8_t)((copies >> 8) & 0xFFU),
+        (uint8_t)(copies & 0xFFU)
+    };
+    if (!write_all(STDOUT_FILENO, page_ftr, sizeof(page_ftr))) {
+        return false;
+    }
+
+    fprintf(stderr, "PAGE: %u %u\n", page_num, copies);
+    fprintf(stderr, "DEBUG: rastertosec: page %u (%ux%u @ %ux%u DPI, paper=%u, %u non-empty bands)\n",
+            page_num, hdr->cupsWidth, height, x_res, y_res, paper_type, bands_sent);
+    return true;
+}
+
+int main(int argc, char *argv[])
+{
+    setbuf(stderr, NULL);
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGTERM, handle_sigterm);
+
+    if (argc != 6 && argc != 7) {
+        fprintf(stderr, "Usage: %s job-id user title copies options [file]\n", argv[0]);
+        return 1;
+    }
+
+    const char *user = argv[2];
+    const char *title = argv[3];
+    long copies_arg = strtol(argv[4], NULL, 10);
+    if (copies_arg < 1) {
+        copies_arg = 1;
+    } else if (copies_arg > 999) {
+        copies_arg = 999;
+    }
+
+    job_options_t opts;
+    parse_job_options(argv[5], &opts);
+
+    int fd = STDIN_FILENO;
+    if (argc == 7) {
+        fd = open(argv[6], O_RDONLY);
+        if (fd < 0) {
+            fprintf(stderr, "ERROR: rastertosec: cannot open %s: %s\n", argv[6], strerror(errno));
+            return 1;
+        }
+    }
+
+    cups_raster_t *ras = cupsRasterOpen(fd, CUPS_RASTER_READ);
+    if (!ras) {
+        fprintf(stderr, "ERROR: rastertosec: cupsRasterOpen failed\n");
+        if (fd != STDIN_FILENO) {
+            close(fd);
+        }
+        return 1;
+    }
+
+    cups_page_header2_t hdr;
+    uint32_t pages = 0;
+    bool ok = true;
+
+    while (!g_canceled && cupsRasterReadHeader2(ras, &hdr)) {
+        pages++;
+        if (pages == 1) {
+            if (!send_pjl_header(user, title, &opts, &hdr)) {
+                ok = false;
+                break;
+            }
+        }
+
+        uint32_t line_bytes = 0;
+        uint8_t *plane = read_page_as_1bit_k(ras, &hdr, &line_bytes);
+        if (!plane) {
+            ok = false;
+            break;
+        }
+
+        uint16_t page_copies = (hdr.NumCopies >= 1 && hdr.NumCopies <= 999)
+                                   ? (uint16_t)hdr.NumCopies
+                                   : (uint16_t)copies_arg;
+
+        if (!emit_qpdl_page(&hdr, &opts, plane, line_bytes, page_copies, pages)) {
+            free(plane);
+            ok = false;
+            break;
+        }
+        free(plane);
+    }
+
+    cupsRasterClose(ras);
+    if (fd != STDIN_FILENO) {
+        close(fd);
+    }
+
+    if (pages == 0) {
+        fprintf(stderr, "ERROR: rastertosec: no pages found in CUPS raster stream\n");
+        return 1;
+    }
+
+    if (ok && !send_pjl_footer()) {
+        ok = false;
+    }
+
+    return ok ? 0 : 1;
 }

@@ -11,32 +11,28 @@
 *%          Samsung Electronics Inc,.
 *%            All Rights Reserved
 *%
-*%  Ported for macOS 27 (macOS 2027) by
-*%  Samsung ML-1630 Series macOS 27 Driver Project
-*%
 *%
 *% ===============================================
 *% PPD for Samsung ML-1630 Series CUPS
-*% For macOS 27 (Apple Silicon ARM64)
+*% For Macintosh Only
 *% ===============================================
-*FileVersion: "3.00.00"
+*FileVersion: "2.00.02"
 *FormatVersion: "4.3"
 *LanguageVersion: English
 *LanguageEncoding: ISOLatin1
 *PCFileName:  "M1630.PPD"
+*APDialogExtension: "/Library/Printers/Samsung/PDEs/Graphic.bundle"
+*APDialogExtension: "/Library/Printers/Samsung/PDEs/Output.bundle"
+*APDialogExtension: "/Library/Printers/Samsung/PDEs/Printer.bundle"
 
-*APDialogExtension: "/Library/Printers/SamsungDriverMacO27Port/PDEs/Graphic.bundle"
-*APDialogExtension: "/Library/Printers/SamsungDriverMacO27Port/PDEs/Output.bundle"
-*APDialogExtension: "/Library/Printers/SamsungDriverMacO27Port/PDEs/Printer.bundle"
-
-*APPrinterIconPath: "/Library/Printers/SamsungDriverMacO27Port/Icons/ML-1630.icns"
+*APPrinterIconPath: "/Library/Printers/Samsung/Icons/ML-1630.icns"
 
 *Manufacturer:  "Samsung"
 *Product: "(Samsung ML-1630 Series)"
 *cupsVersion: 1.4
 *cupsManualCopies: True
 *cupsModelNumber: 0
-*cupsFilter:  "application/vnd.cups-raster 0 /Library/Printers/SamsungDriverMacO27Port/Filters/rastertosec"
+*cupsFilter:  "application/vnd.cups-raster 0 /Library/Printers/Samsung/Filters/rastertosec"
 *ModelName:     "Samsung ML-1630 Series"
 *ShortNickName: "Samsung ML-1630 Series"
 *NickName:      "Samsung ML-1630 Series"
@@ -61,59 +57,59 @@
 *% =========================================================
 *% Help file
 *% =========================================================
-*AboutHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/English/About.html"
-*OutputHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/English/Output.html"
-*PrinterHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/English/Printer.html"
-*GraphicHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/English/Graphic.html"
+*AboutHelpPath: "/Library/Printers/Samsung/ML-1630/Help/English/About.html"
+*OutputHelpPath: "/Library/Printers/Samsung/ML-1630/Help/English/Output.html"
+*PrinterHelpPath: "/Library/Printers/Samsung/ML-1630/Help/English/Printer.html"
+*GraphicHelpPath: "/Library/Printers/Samsung/ML-1630/Help/English/Graphic.html"
 
-*de.AboutHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/German/About.html"
-*de.OutputHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/German/Output.html"
-*de.PrinterHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/German/Printer.html"
-*de.GraphicHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/German/Graphic.html"
+*de.AboutHelpPath: "/Library/Printers/Samsung/ML-1630/Help/German/About.html"
+*de.OutputHelpPath: "/Library/Printers/Samsung/ML-1630/Help/German/Output.html"
+*de.PrinterHelpPath: "/Library/Printers/Samsung/ML-1630/Help/German/Printer.html"
+*de.GraphicHelpPath: "/Library/Printers/Samsung/ML-1630/Help/German/Graphic.html"
 
-*es.AboutHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/Spanish/About.html"
-*es.OutputHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/Spanish/Output.html"
-*es.PrinterHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/Spanish/Printer.html"
-*es.GraphicHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/Spanish/Graphic.html"
+*es.AboutHelpPath: "/Library/Printers/Samsung/ML-1630/Help/Spanish/About.html"
+*es.OutputHelpPath: "/Library/Printers/Samsung/ML-1630/Help/Spanish/Output.html"
+*es.PrinterHelpPath: "/Library/Printers/Samsung/ML-1630/Help/Spanish/Printer.html"
+*es.GraphicHelpPath: "/Library/Printers/Samsung/ML-1630/Help/Spanish/Graphic.html"
 
-*fr.AboutHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/French/About.html"
-*fr.OutputHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/French/Output.html"
-*fr.PrinterHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/French/Printer.html"
-*fr.GraphicHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/French/Graphic.html"
+*fr.AboutHelpPath: "/Library/Printers/Samsung/ML-1630/Help/French/About.html"
+*fr.OutputHelpPath: "/Library/Printers/Samsung/ML-1630/Help/French/Output.html"
+*fr.PrinterHelpPath: "/Library/Printers/Samsung/ML-1630/Help/French/Printer.html"
+*fr.GraphicHelpPath: "/Library/Printers/Samsung/ML-1630/Help/French/Graphic.html"
 
-*it.AboutHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/Italian/About.html"
-*it.OutputHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/Italian/Output.html"
-*it.PrinterHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/Italian/Printer.html"
-*it.GraphicHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/Italian/Graphic.html"
+*it.AboutHelpPath: "/Library/Printers/Samsung/ML-1630/Help/Italian/About.html"
+*it.OutputHelpPath: "/Library/Printers/Samsung/ML-1630/Help/Italian/Output.html"
+*it.PrinterHelpPath: "/Library/Printers/Samsung/ML-1630/Help/Italian/Printer.html"
+*it.GraphicHelpPath: "/Library/Printers/Samsung/ML-1630/Help/Italian/Graphic.html"
 
-*ko.AboutHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/ko/About.html"
-*ko.OutputHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/ko/Output.html"
-*ko.PrinterHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/ko/Printer.html"
-*ko.GraphicHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/ko/Graphic.html"
+*ko.AboutHelpPath: "/Library/Printers/Samsung/ML-1630/Help/ko/About.html"
+*ko.OutputHelpPath: "/Library/Printers/Samsung/ML-1630/Help/ko/Output.html"
+*ko.PrinterHelpPath: "/Library/Printers/Samsung/ML-1630/Help/ko/Printer.html"
+*ko.GraphicHelpPath: "/Library/Printers/Samsung/ML-1630/Help/ko/Graphic.html"
 
-*nl.AboutHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/Dutch/About.html"
-*nl.OutputHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/Dutch/Output.html"
-*nl.PrinterHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/Dutch/Printer.html"
-*nl.GraphicHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/Dutch/Graphic.html"
+*nl.AboutHelpPath: "/Library/Printers/Samsung/ML-1630/Help/Dutch/About.html"
+*nl.OutputHelpPath: "/Library/Printers/Samsung/ML-1630/Help/Dutch/Output.html"
+*nl.PrinterHelpPath: "/Library/Printers/Samsung/ML-1630/Help/Dutch/Printer.html"
+*nl.GraphicHelpPath: "/Library/Printers/Samsung/ML-1630/Help/Dutch/Graphic.html"
 
-*pt.AboutHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/pt/About.html"
-*pt.OutputHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/pt/Output.html"
-*pt.PrinterHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/pt/Printer.html"
-*pt.GraphicHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/pt/Graphic.html"
+*pt.AboutHelpPath: "/Library/Printers/Samsung/ML-1630/Help/pt/About.html"
+*pt.OutputHelpPath: "/Library/Printers/Samsung/ML-1630/Help/pt/Output.html"
+*pt.PrinterHelpPath: "/Library/Printers/Samsung/ML-1630/Help/pt/Printer.html"
+*pt.GraphicHelpPath: "/Library/Printers/Samsung/ML-1630/Help/pt/Graphic.html"
 
-*zh_CN.AboutHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/zh_CN/About.html"
-*zh_CN.OutputHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/zh_CN/Output.html"
-*zh_CN.PrinterHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/zh_CN/Printer.html"
-*zh_CN.GraphicHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/zh_CN/Graphic.html"
+*zh_CN.AboutHelpPath: "/Library/Printers/Samsung/ML-1630/Help/zh_CN/About.html"
+*zh_CN.OutputHelpPath: "/Library/Printers/Samsung/ML-1630/Help/zh_CN/Output.html"
+*zh_CN.PrinterHelpPath: "/Library/Printers/Samsung/ML-1630/Help/zh_CN/Printer.html"
+*zh_CN.GraphicHelpPath: "/Library/Printers/Samsung/ML-1630/Help/zh_CN/Graphic.html"
 
-*zh_TW.AboutHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/zh_TW/About.html"
-*zh_TW.OutputHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/zh_TW/Output.html"
-*zh_TW.PrinterHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/zh_TW/Printer.html"
-*zh_TW.GraphicHelpPath: "/Library/Printers/SamsungDriverMacO27Port/ML-1630/Help/zh_TW/Graphic.html"
+*zh_TW.AboutHelpPath: "/Library/Printers/Samsung/ML-1630/Help/zh_TW/About.html"
+*zh_TW.OutputHelpPath: "/Library/Printers/Samsung/ML-1630/Help/zh_TW/Output.html"
+*zh_TW.PrinterHelpPath: "/Library/Printers/Samsung/ML-1630/Help/zh_TW/Printer.html"
+*zh_TW.GraphicHelpPath: "/Library/Printers/Samsung/ML-1630/Help/zh_TW/Graphic.html"
 
 *% =========================================================
 *% Installable Options
-*% =========================================================
+*% =========================================================  
 *OpenGroup: InstallableOptions/Installed Options
 *OpenUI *AltitudeOption/High Altitude Correction: PickOne
 *DefaultAltitudeOption: Off
@@ -201,10 +197,10 @@
 *% =========================================================
 *% Table names
 *% =========================================================
-*eGray1D600600:   "/Library/Printers/SamsungDriverMacO27Port/Resources/Gray1D_600"
-*eGrayHT600600:   "/Library/Printers/SamsungDriverMacO27Port/Resources/GrayHT_600"
-*eGray1D1200600:  "/Library/Printers/SamsungDriverMacO27Port/Resources/Gray1D_1200600"
-*eGrayHT1200600:  "/Library/Printers/SamsungDriverMacO27Port/Resources/GrayHT_1200600"
+*eGray1D600600:   "/Library/Printers/Samsung/ML-1630/Gray1D_600"
+*eGrayHT600600:   "/Library/Printers/Samsung/ML-1630/GrayHT_600"
+*eGray1D1200600:  "/Library/Printers/Samsung/ML-1630/Gray1D_1200600"
+*eGrayHT1200600:  "/Library/Printers/Samsung/ML-1630/GrayHT_1200600"
 
 *% =========================================================
 *%  Paper Handling
@@ -354,12 +350,12 @@
 *Font ZapfChancery-MediumItalic: Standard "(001.007S)" Standard ROM
 *Font ZapfDingbats: Special "(001.004S)" Standard ROM
 *%
-*% End of "$Id: stcolor.ppd,v 3.00.00 2025/12/04 00:00:00 macos27port Exp $".
+*% End of "$Id: stcolor.ppd,v 1.8 2002/12/17 19:00:10 swdev Exp $".
 *%
 *% German localization
 *de.Translation ModelName/ML-1630 Series: ""
 *de.Translation General/General: ""
-*de.Translation AltitudeOption/Hohenkorrektur: ""
+*de.Translation AltitudeOption/Höhenkorrektur: ""
 *de.AltitudeOption Off/Aus: ""
 *de.AltitudeOption On/Ein: ""
 *de.Translation TonerSave/Toner-Sparbetrieb: ""
@@ -397,13 +393,13 @@
 *de.MediaType Default/Druckereinstellungen: ""
 *de.MediaType Plain/Normalpapier: ""
 *de.MediaType Thick/Dickes Papier: ""
-*de.MediaType Thin/Dunnes Papier: ""
+*de.MediaType Thin/Dünnes Papier: ""
 *de.MediaType Bond/Bankpost-Papier: ""
 *de.MediaType Card/Karton: ""
 *de.MediaType Label/Etiketten: ""
 *de.MediaType Transparency/Folien: ""
 *de.MediaType Recycled/Recycling-Papier: ""
-*de.Translation Resolution/Auflosung: ""
+*de.Translation Resolution/Auflösung: ""
 *de.Resolution 1200x600dpi/1200 dpi (Optimal): ""
 *de.Resolution 600dpi/600 dpi (Normal): ""
 *de.Translation ColorModel/Farbmodus: ""
@@ -411,11 +407,11 @@
 *% Spanish localization
 *es.Translation ModelName/ML-1630 Series: ""
 *es.Translation General/General: ""
-*es.Translation AltitudeOption/Correccion para gran altitud: ""
+*es.Translation AltitudeOption/Corrección para gran altitud: ""
 *es.AltitudeOption Off/Desactivado: ""
 *es.AltitudeOption On/Activado: ""
-*es.Translation TonerSave/Modo Ahorro de toner: ""
-*es.TonerSave PrinterSetting/Configuracion de la impresora: ""
+*es.Translation TonerSave/Modo Ahorro de tóner: ""
+*es.TonerSave PrinterSetting/Configuración de la impresora: ""
 *es.TonerSave On/Activado: ""
 *es.TonerSave Off/Desactivado: ""
 *es.Translation Darkness/Oscuridad: ""
@@ -430,8 +426,8 @@
 *es.PageSize Executive/Ejecutivo: ""
 *es.PageSize A4/A4: ""
 *es.PageSize A5/A5: ""
-*es.PageSize B5-JIS/B5 JIS: ""
-*es.PageSize B5-ISO/B5 ISO: ""
+*es.PageSize B5-JIS/JIS B5: ""
+*es.PageSize B5-ISO/ISO B5: ""
 *es.PageSize A6/A6: ""
 *es.PageSize Custom/Custom: ""
 *es.Translation PageRegion/PageRegion: ""
@@ -439,8 +435,8 @@
 *es.PageRegion Executive/Ejecutivo: ""
 *es.PageRegion A4/A4: ""
 *es.PageRegion A5/A5: ""
-*es.PageRegion B5-JIS/B5 JIS: ""
-*es.PageRegion B5-ISO/B5 ISO: ""
+*es.PageRegion B5-JIS/JIS B5: ""
+*es.PageRegion B5-ISO/ISO B5: ""
 *es.PageRegion A6/A6: ""
 *es.PageRegion Custom/Custom: ""
 *es.Translation InputSlot/Paper Source: ""
@@ -455,7 +451,7 @@
 *es.MediaType Label/Etiquetas: ""
 *es.MediaType Transparency/Transparencia: ""
 *es.MediaType Recycled/Reciclado: ""
-*es.Translation Resolution/Resolucion: ""
+*es.Translation Resolution/Resolución: ""
 *es.Resolution 1200x600dpi/1.200 ppp Class (Perfecta): ""
 *es.Resolution 600dpi/600 ppp (Normal): ""
 *es.Translation ColorModel/Modo de color: ""
@@ -464,19 +460,19 @@
 *fr.Translation ModelName/ML-1630 Series: ""
 *fr.Translation General/General: ""
 *fr.Translation AltitudeOption/Correction pour zones de haute altitude: ""
-*fr.AltitudeOption Off/Desactive: ""
-*fr.AltitudeOption On/Active: ""
-*fr.Translation TonerSave/Mode economie d'encre: ""
+*fr.AltitudeOption Off/Désactivé: ""
+*fr.AltitudeOption On/Activé: ""
+*fr.Translation TonerSave/Mode économie d'encre: ""
 *fr.TonerSave PrinterSetting/Configuration de l'imprimante: ""
-*fr.TonerSave On/Active: ""
-*fr.TonerSave Off/Desactive: ""
-*fr.Translation Darkness/Obscurite: ""
+*fr.TonerSave On/Activé: ""
+*fr.TonerSave Off/Désactivé: ""
+*fr.Translation Darkness/Obscurité: ""
 *fr.Darkness Normal/Normal: ""
 *fr.Darkness Light/Clair: ""
-*fr.Darkness Dark/Fonce: ""
-*fr.Translation Reprint/Reimpression apres bourrage: ""
-*fr.Reprint Off/Desactive: ""
-*fr.Reprint On/Active: ""
+*fr.Darkness Dark/Foncé: ""
+*fr.Translation Reprint/Réimpression après bourrage: ""
+*fr.Reprint Off/Désactivé: ""
+*fr.Reprint On/Activé: ""
 *fr.Translation PageSize/PageSize: ""
 *fr.PageSize Letter/Lettre: ""
 *fr.PageSize Executive/Exécutif: ""
@@ -498,7 +494,7 @@
 *fr.Translation InputSlot/Papier Alimentation: ""
 *fr.InputSlot Tray1/Bac 1: ""
 *fr.Translation MediaType/Papier Type: ""
-*fr.MediaType Default/Options par defaut: ""
+*fr.MediaType Default/Options par défaut: ""
 *fr.MediaType Plain/Papier ordinaire: ""
 *fr.MediaType Thick/Papier épais: ""
 *fr.MediaType Thin/Papier fin: ""
@@ -506,8 +502,8 @@
 *fr.MediaType Card/Papier cartonné: ""
 *fr.MediaType Label/Étiquettes: ""
 *fr.MediaType Transparency/Transparent: ""
-*fr.MediaType Recycled/Papier recycle: ""
-*fr.Translation Resolution/Resolution: ""
+*fr.MediaType Recycled/Papier recyclé: ""
+*fr.Translation Resolution/Résolution: ""
 *fr.Resolution 1200x600dpi/1200 ppp extra (optimale): ""
 *fr.Resolution 600dpi/600 ppp (normale): ""
 *fr.Translation ColorModel/Mode Couleur: ""
@@ -518,7 +514,7 @@
 *it.Translation AltitudeOption/Correzione altitudine elevata: ""
 *it.AltitudeOption Off/Disattivato: ""
 *it.AltitudeOption On/Attivato: ""
-*it.Translation TonerSave/Modalita risparmio toner: ""
+*it.Translation TonerSave/Modalità risparmio toner: ""
 *it.TonerSave PrinterSetting/Impostazione stampante: ""
 *it.TonerSave On/Attivato: ""
 *it.TonerSave Off/Disattivato: ""
@@ -560,9 +556,9 @@
 *it.MediaType Transparency/Lucidi: ""
 *it.MediaType Recycled/Riciclata: ""
 *it.Translation Resolution/Risoluzione: ""
-*it.Resolution 1200x600dpi/Qualita 1200 dpi (migliore): ""
+*it.Resolution 1200x600dpi/Qualità 1200 dpi (migliore): ""
 *it.Resolution 600dpi/600 dpi (normale): ""
-*it.Translation ColorModel/Modalita colori: ""
+*it.Translation ColorModel/Modalità colori: ""
 *it.ColorModel Gray/Scala di grigi: ""
 *% Korean localization
 *ko.Translation ModelName/ML-1630 Series: ""
@@ -690,8 +686,8 @@
 *pt.PageSize Executive/Executivo: ""
 *pt.PageSize A4/A4: ""
 *pt.PageSize A5/A5: ""
-*pt.PageSize B5-JIS/B5 JIS: ""
-*pt.PageSize B5-ISO/B5 ISO: ""
+*pt.PageSize B5-JIS/JIS B5: ""
+*pt.PageSize B5-ISO/ISO B5: ""
 *pt.PageSize A6/A6: ""
 *pt.PageSize Custom/Custom: ""
 *pt.Translation PageRegion/PageRegion: ""
@@ -699,8 +695,8 @@
 *pt.PageRegion Executive/Executivo: ""
 *pt.PageRegion A4/A4: ""
 *pt.PageRegion A5/A5: ""
-*pt.PageRegion B5-JIS/B5 JIS: ""
-*pt.PageRegion B5-ISO/B5 ISO: ""
+*pt.PageRegion B5-JIS/JIS B5: ""
+*pt.PageRegion B5-ISO/ISO B5: ""
 *pt.PageRegion A6/A6: ""
 *pt.PageRegion Custom/Custom: ""
 *pt.Translation InputSlot/Origem do papel: ""
@@ -758,6 +754,7 @@
 *zh_CN.Translation InputSlot/纸张来源: ""
 *zh_CN.InputSlot Tray1/纸盘 1: ""
 *zh_CN.Translation MediaType/纸张类型: ""
+*zh_CN.MediaType Default/打印机默认值: ""
 *zh_CN.MediaType Plain/普通纸: ""
 *zh_CN.MediaType Thick/厚纸: ""
 *zh_CN.MediaType Thin/薄纸: ""
